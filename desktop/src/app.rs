@@ -125,12 +125,12 @@ impl PackWindow {
             prompt: Some("Выбрать файлы для ZIP".into()),
         });
         cx.spawn_in(window, async move |entity, cx| {
-            if let Ok(Ok(Some(paths))) = dialog.await {
-                if !paths.is_empty() {
-                    let _ = entity.update_in(cx, |this, window, cx| {
-                        this.choose_destination(paths, window, cx);
-                    });
-                }
+            if let Ok(Ok(Some(paths))) = dialog.await
+                && !paths.is_empty()
+            {
+                let _ = entity.update_in(cx, |this, window, cx| {
+                    this.choose_destination(paths, window, cx);
+                });
             }
         })
         .detach();
@@ -318,54 +318,52 @@ impl Render for PackWindow {
             .toolbar()
             .flex_shrink_0()
             .child(
-                theme
-                    .button(
-                        Button::Primary,
-                        button_state(&self.open_focus, window, self.busy),
-                        "Открыть ZIP",
-                    )
-                    .id("open")
-                    .track_focus(&self.open_focus)
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_archive(window, cx))),
+                command_button(
+                    theme,
+                    Button::Primary,
+                    button_state(&self.open_focus, window, self.busy),
+                    "Открыть ZIP",
+                    "open",
+                )
+                .track_focus(&self.open_focus)
+                .on_click(cx.listener(|this, _, window, cx| this.choose_archive(window, cx))),
             )
             .child(
-                theme
-                    .button(
-                        Button::Quiet,
-                        button_state(&self.create_focus, window, self.busy),
-                        "Создать ZIP",
-                    )
-                    .id("create")
-                    .track_focus(&self.create_focus)
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_sources(window, cx))),
+                command_button(
+                    theme,
+                    Button::Quiet,
+                    button_state(&self.create_focus, window, self.busy),
+                    "Создать ZIP",
+                    "create",
+                )
+                .track_focus(&self.create_focus)
+                .on_click(cx.listener(|this, _, window, cx| this.choose_sources(window, cx))),
             )
             .child(div().flex_1())
             .when(self.cancel.is_some(), |bar| {
                 bar.child(
-                    theme
-                        .button(
-                            Button::Quiet,
-                            button_state(&self.cancel_focus, window, false),
-                            "Отменить",
-                        )
-                        .id("cancel")
-                        .track_focus(&self.cancel_focus)
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
+                    command_button(
+                        theme,
+                        Button::Quiet,
+                        button_state(&self.cancel_focus, window, false),
+                        "Отменить",
+                        "cancel",
+                    )
+                    .track_focus(&self.cancel_focus)
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
                 )
             })
             .when(self.archive.is_some(), |bar| {
                 bar.child(
-                    theme
-                        .button(
-                            Button::Toolbar,
-                            button_state(&self.extract_focus, window, !can_extract),
-                            "Извлечь рядом",
-                        )
-                        .id("extract")
-                        .track_focus(&self.extract_focus)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.extract_archive(window, cx)),
-                        ),
+                    command_button(
+                        theme,
+                        Button::Toolbar,
+                        button_state(&self.extract_focus, window, !can_extract),
+                        "Извлечь рядом",
+                        "extract",
+                    )
+                    .track_focus(&self.extract_focus)
+                    .on_click(cx.listener(|this, _, window, cx| this.extract_archive(window, cx))),
                 )
             });
         let content = div()
@@ -444,6 +442,37 @@ fn button_state(focus: &FocusHandle, window: &Window, disabled: bool) -> Interac
         keyboard_focus: !disabled && focus.is_focused(window) && window.last_input_was_keyboard(),
         ..Interaction::default()
     }
+}
+
+fn command_button(
+    theme: NativeTheme,
+    role: Button,
+    state: Interaction,
+    label: &'static str,
+    id: &'static str,
+) -> Stateful<Div> {
+    let button = theme.button(role, state, label).id(id);
+    if state.disabled {
+        return button;
+    }
+    let hover = theme.tokens.button(
+        role,
+        Interaction {
+            hovered: true,
+            ..state
+        },
+    );
+    let pressed = theme.tokens.button(
+        role,
+        Interaction {
+            pressed: true,
+            ..state
+        },
+    );
+    button
+        .cursor_pointer()
+        .hover(move |style| style.bg(gpui_rgb(hover.fill)))
+        .active(move |style| style.bg(gpui_rgb(pressed.fill)))
 }
 
 fn operation_error(label: &str, error: io::Error) -> String {
