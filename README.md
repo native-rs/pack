@@ -1,28 +1,20 @@
-# Pack
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/pack-dark.svg">
+  <img src="media/pack-light.svg" alt="Pack — архиватор native. для Windows 11" width="100%">
+</picture>
 
-Открой ZIP, чтобы увидеть его содержимое. Собери несколько файлов в один архив или извлеки его в соседнюю папку. Pack — архиватор native. для Windows 11.
+<picture><source media="(prefers-color-scheme: dark)" srcset="media/pack-icon-dark.svg"><img src="media/pack-icon-light.svg" width="24" height="24" alt=""></picture> Открой архив и сразу увидишь, что внутри. Собери файлы в один ZIP для отправки или распакуй полученный архив в соседнюю папку.
 
-**Первый срез.** Окно Pack умеет открыть ZIP, показать список, создать архив из выбранных файлов и извлечь его рядом. Командная строка также принимает целые папки. Распаковка создаёт новую папку. Отмена сохраняет полностью извлечённые файлы и убирает незавершённый временный файл.
+**[Скачать Pack для Windows 11 →](https://github.com/native-rs/pack/releases)** · [Сообщить о проблеме](https://github.com/native-rs/pack/issues/new)
 
-## Запуск
+## Что можно сделать
 
-```powershell
-cargo run -p pack-desktop
-cargo run -p pack-desktop -- "C:\Files\archive.zip"
-```
+- **Посмотреть, что прислали.** Открой ZIP и проверь имена и размеры файлов до распаковки.
+- **Подготовить вложение.** Выбери договор, смету и приложения, сохрани одним ZIP и отправь одним файлом.
+- **Распаковать рядом.** Pack создаст папку с именем архива. Текущие файлы на диске сохранятся, а при отмене останется то, что уже успело распаковаться.
 
-Командная строка для сборки и проверок движка.
+## В составе native.
 
-```powershell
-cargo run -- list "archive.zip"
-cargo run -- create "archive.zip" "Документы"
-cargo run -- extract "archive.zip" "Распаковано"
-```
+Pack открывается отдельным окном из меню «Пуск». В пробной версии доступен ZIP. Интеграция архивов с [Path](https://github.com/native-rs/path), очередь операций в [Flow](https://github.com/native-rs/flow) и поддержка 7z и RAR запланированы.
 
-## Основа
-
-Движок написан на Rust и отделён от окна. Пробный выпуск читает и пишет ZIP с методами Store и Deflate. Файлы обрабатываются потоково. Создание ZIP идёт через временный файл и публикует результат только после успешного завершения.
-
-Окно использует GPUI и `native-ui` из SDK. Светлая и тёмная темы, кнопки, список, панель команд и строка состояния берутся из той же ревизии, что использует Path Preview. Источник снимка SDK указан в [SOURCE](vendor/native-sdk/SOURCE).
-
-Интеграция с [Path](https://github.com/native-rs/path), очередь [Flow](https://github.com/native-rs/flow), 7z и RAR относятся к следующим этапам.
+[Весь каталог native.](https://github.com/native-rs#компоненты) · [Сборка из исходников](docs/development.md)
