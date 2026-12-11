@@ -1,0 +1,12 @@
+[package]
+name = "pack-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+native-pack = { path = ".." }
+native-ui = { path = "../vendor/native-sdk/crates/native-ui", features = ["gpui"] }

@@ -1,0 +1,455 @@
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use gpui::{prelude::*, *};
+use native_pack::{Entry, create, extract, list};
+use native_ui::{
+    Button, ColorScheme, Interaction,
+    gpui_kit::{NativeTheme, gpui_rgb},
+};
+
+pub fn run() {
+    let initial = std::env::args_os().nth(1).map(PathBuf::from);
+    gpui_platform::application().run(move |cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(720.), px(510.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(560.), px(370.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Pack".into()),
+                ..Default::default()
+            }),
+            window_background: WindowBackgroundAppearance::Opaque,
+            ..Default::default()
+        };
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let opened = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| PackWindow::new(initial, window, cx))
+        });
+        cx.spawn(async move |cx| match opened.await {
+            Ok(handle) => cx.update(|app| {
+                let _ = handle.update(app, |_, window, _| window.activate_window());
+            }),
+            Err(error) => {
+                eprintln!("Не удалось открыть Pack: {error:#}");
+                cx.update(|app| app.quit());
+            }
+        })
+        .detach();
+    });
+}
+
+struct PackWindow {
+    archive: Option<PathBuf>,
+    entries: Vec<Entry>,
+    status: String,
+    busy: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    focus: FocusHandle,
+    open_focus: FocusHandle,
+    create_focus: FocusHandle,
+    extract_focus: FocusHandle,
+    cancel_focus: FocusHandle,
+}
+
+impl PackWindow {
+    fn new(initial: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self {
+            archive: None,
+            entries: Vec::new(),
+            status: "Готово".into(),
+            busy: false,
+            cancel: None,
+            focus: cx.focus_handle(),
+            open_focus: cx.focus_handle().tab_stop(true),
+            create_focus: cx.focus_handle().tab_stop(true),
+            extract_focus: cx.focus_handle().tab_stop(true),
+            cancel_focus: cx.focus_handle().tab_stop(true),
+        };
+        window.focus(&view.open_focus, cx);
+        if let Some(path) = initial {
+            view.load(path, window, cx);
+        }
+        view
+    }
+
+    fn choose_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Открыть архив ZIP".into()),
+        });
+        cx.spawn_in(window, async move |entity, cx| match dialog.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = entity.update_in(cx, |this, window, cx| this.load(path, window, cx));
+                }
+            }
+            Ok(Ok(None)) => {}
+            _ => {
+                let _ = entity.update_in(cx, |this, _, cx| {
+                    this.status = "Не удалось открыть диалог выбора файла".into();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn choose_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Выбрать файлы для ZIP".into()),
+        });
+        cx.spawn_in(window, async move |entity, cx| {
+            if let Ok(Ok(Some(paths))) = dialog.await {
+                if !paths.is_empty() {
+                    let _ = entity.update_in(cx, |this, window, cx| {
+                        this.choose_destination(paths, window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn choose_destination(
+        &mut self,
+        sources: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = sources
+            .first()
+            .and_then(|path| path.parent())
+            .unwrap_or(Path::new("."));
+        let dialog = cx.prompt_for_new_path(start, Some("Архив.zip"));
+        cx.spawn_in(window, async move |entity, cx| {
+            if let Ok(Ok(Some(mut path))) = dialog.await {
+                if path
+                    .extension()
+                    .is_none_or(|suffix| !suffix.eq_ignore_ascii_case("zip"))
+                {
+                    let path_name = path.as_mut_os_string();
+                    path_name.push(".zip");
+                }
+                let _ = entity.update_in(cx, |this, window, cx| {
+                    this.create_archive(sources, path, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status = "Читаю содержимое…".into();
+        cx.notify();
+        let input = path.clone();
+        let task = cx.background_spawn(async move { list(&input) });
+        cx.spawn_in(window, async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update_in(cx, |this, _, cx| {
+                this.busy = false;
+                match result {
+                    Ok(entries) => {
+                        this.status = format!("Записей в архиве: {}", entries.len());
+                        this.entries = entries;
+                        this.archive = Some(path);
+                    }
+                    Err(error) => this.status = format!("Не удалось открыть архив. {error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn create_archive(
+        &mut self,
+        sources: Vec<PathBuf>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let token = self.start_job("Создаю ZIP…", cx);
+        let output = path.clone();
+        let task = cx.background_spawn(async move {
+            create(&sources, &output, || token.load(Ordering::Relaxed), |_| {})
+        });
+        cx.spawn_in(window, async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.finish_job();
+                match result {
+                    Ok(_) => this.load(path, window, cx),
+                    Err(error) => {
+                        this.status = operation_error("Не удалось создать ZIP", error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn extract_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(path) = self.archive.clone() else {
+            return;
+        };
+        let Some(stem) = path.file_stem() else { return };
+        let destination = path.with_file_name(stem);
+        let token = self.start_job("Извлекаю файлы…", cx);
+        let output = destination.clone();
+        let task = cx.background_spawn(async move {
+            extract(&path, &output, || token.load(Ordering::Relaxed), |_| {})
+        });
+        cx.spawn_in(window, async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update_in(cx, |this, _, cx| {
+                this.finish_job();
+                this.status = match result {
+                    Ok(progress) => format!(
+                        "Извлечено файлов: {} · {}",
+                        progress.files,
+                        destination.display()
+                    ),
+                    Err(error) => operation_error("Не удалось извлечь файлы", error),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_job(&mut self, status: &str, cx: &mut Context<Self>) -> Arc<AtomicBool> {
+        self.busy = true;
+        self.status = status.into();
+        let token = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(token.clone());
+        cx.notify();
+        token
+    }
+
+    fn finish_job(&mut self) {
+        self.busy = false;
+        self.cancel = None;
+    }
+
+    fn cancel_job(&mut self, cx: &mut Context<Self>) {
+        if let Some(token) = &self.cancel {
+            token.store(true, Ordering::Relaxed);
+            self.status = "Останавливаю операцию…".into();
+            cx.notify();
+        }
+    }
+
+    fn rows(&self, range: std::ops::Range<usize>, theme: NativeTheme) -> Vec<Div> {
+        range
+            .map(|index| {
+                let row = &self.entries[index];
+                theme
+                    .list_row(Interaction::default())
+                    .gap(px(f32::from(theme.tokens.metrics.gap_sm)))
+                    .px(px(f32::from(theme.tokens.metrics.gap_md)))
+                    .child(div().min_w_0().flex_1().truncate().child(row.name.clone()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(gpui_rgb(theme.tokens.colors.muted))
+                            .child(if row.is_dir {
+                                "Папка".into()
+                            } else {
+                                format!("{} байт", row.size)
+                            }),
+                    )
+            })
+            .collect()
+    }
+}
+
+impl Render for PackWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scheme = match window.appearance() {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => ColorScheme::Dark,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => ColorScheme::Light,
+        };
+        let theme = NativeTheme::new(scheme);
+        let can_extract = self.archive.is_some() && !self.busy;
+        let archive_name = self
+            .archive
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+
+        let commands = theme
+            .toolbar()
+            .flex_shrink_0()
+            .child(
+                theme
+                    .button(
+                        Button::Primary,
+                        button_state(&self.open_focus, window, self.busy),
+                        "Открыть ZIP",
+                    )
+                    .id("open")
+                    .track_focus(&self.open_focus)
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_archive(window, cx))),
+            )
+            .child(
+                theme
+                    .button(
+                        Button::Quiet,
+                        button_state(&self.create_focus, window, self.busy),
+                        "Создать ZIP",
+                    )
+                    .id("create")
+                    .track_focus(&self.create_focus)
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_sources(window, cx))),
+            )
+            .child(div().flex_1())
+            .when(self.cancel.is_some(), |bar| {
+                bar.child(
+                    theme
+                        .button(
+                            Button::Quiet,
+                            button_state(&self.cancel_focus, window, false),
+                            "Отменить",
+                        )
+                        .id("cancel")
+                        .track_focus(&self.cancel_focus)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
+                )
+            })
+            .when(self.archive.is_some(), |bar| {
+                bar.child(
+                    theme
+                        .button(
+                            Button::Toolbar,
+                            button_state(&self.extract_focus, window, !can_extract),
+                            "Извлечь рядом",
+                        )
+                        .id("extract")
+                        .track_focus(&self.extract_focus)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.extract_archive(window, cx)),
+                        ),
+                )
+            });
+        let content = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(gpui_rgb(theme.tokens.colors.paper))
+            .when_some(archive_name, |content, name| {
+                content.child(
+                    theme
+                        .section_header(name)
+                        .px(px(f32::from(theme.tokens.metrics.gap_md))),
+                )
+            })
+            .when(self.entries.is_empty(), |content| {
+                content.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(gpui_rgb(theme.tokens.colors.muted))
+                        .child(if self.archive.is_some() {
+                            "В архиве нет файлов"
+                        } else {
+                            "Открой ZIP, чтобы увидеть его содержимое"
+                        }),
+                )
+            })
+            .when(!self.entries.is_empty(), |content| {
+                content.child(
+                    uniform_list(
+                        "entries",
+                        self.entries.len(),
+                        cx.processor(move |this, range, _, _| this.rows(range, theme)),
+                    )
+                    .flex_1(),
+                )
+            });
+
+        theme
+            .window_surface()
+            .bg(gpui_rgb(theme.tokens.colors.canvas))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
+                    "tab" => window.focus_next(cx),
+                    "o" if event.keystroke.modifiers.control => this.choose_archive(window, cx),
+                    "enter" | "space" if this.open_focus.is_focused(window) => {
+                        this.choose_archive(window, cx)
+                    }
+                    "enter" | "space" if this.create_focus.is_focused(window) => {
+                        this.choose_sources(window, cx)
+                    }
+                    "enter" | "space" if this.extract_focus.is_focused(window) => {
+                        this.extract_archive(window, cx)
+                    }
+                    "enter" | "space" if this.cancel_focus.is_focused(window) => {
+                        this.cancel_job(cx)
+                    }
+                    "escape" => this.cancel_job(cx),
+                    _ => {}
+                }
+            }))
+            .child(commands)
+            .child(content)
+            .child(theme.status_bar(self.status.clone(), "ZIP").flex_shrink_0())
+    }
+}
+
+fn button_state(focus: &FocusHandle, window: &Window, disabled: bool) -> Interaction {
+    Interaction {
+        disabled,
+        keyboard_focus: !disabled && focus.is_focused(window) && window.last_input_was_keyboard(),
+        ..Interaction::default()
+    }
+}
+
+fn operation_error(label: &str, error: io::Error) -> String {
+    if error.kind() == io::ErrorKind::Interrupted {
+        "Операция отменена".into()
+    } else {
+        format!("{label}. {error}")
+    }
+}

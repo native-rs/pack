@@ -1,0 +1,16 @@
+[package]
+name = "native-pack"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+members = ["desktop"]
+default-members = ["."]
+exclude = ["vendor/native-sdk"]
+resolver = "3"
+
+[dependencies]
+tempfile = "3"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
