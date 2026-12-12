@@ -2727,9 +2727,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "native-pack"
-version = "0.1.1"
+name = "native-contracts"
+version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "native-fs"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "native-pack"
+version = "0.1.2"
+dependencies = [
+ "native-fs",
  "tempfile",
  "zip",
 ]
@@ -3277,12 +3296,13 @@ dependencies = [
 
 [[package]]
 name = "pack-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-channel",
  "embed-resource",
  "gpui",
  "gpui_platform",
+ "native-contracts",
  "native-pack",
  "native-ui",
 ]

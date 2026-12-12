@@ -8,14 +8,26 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use native_pack::{Entry, Progress, create, extract, list};
+use native_contracts::{Action, read_frame};
+use native_pack::{Entry, Progress, create, extract_beside, list_with_cancel};
 use native_ui::{
     Button, ColorScheme, Interaction,
     gpui_kit::{NativeTheme, gpui_rgb},
 };
 
 pub fn run() {
-    let initial = std::env::args_os().nth(1).map(PathBuf::from);
+    let initial = match std::env::args_os().nth(1) {
+        Some(arg) if arg == "--native-request" => {
+            let Ok(request) = read_frame(&mut io::stdin().lock()) else {
+                std::process::exit(2);
+            };
+            let Action::OpenArchive { archive } = request.action else {
+                std::process::exit(2);
+            };
+            Some(PathBuf::from(archive))
+        }
+        path => path.map(PathBuf::from),
+    };
     gpui_platform::application().run(move |cx| {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -57,6 +69,8 @@ struct PackWindow {
     archive: Option<PathBuf>,
     entries: Vec<Entry>,
     status: String,
+    total_bytes: u64,
+    fraction: Option<f32>,
     busy: bool,
     cancel: Option<Arc<AtomicBool>>,
     focus: FocusHandle,
@@ -72,6 +86,8 @@ impl PackWindow {
             archive: None,
             entries: Vec::new(),
             status: "Готово".into(),
+            total_bytes: 0,
+            fraction: None,
             busy: false,
             cancel: None,
             focus: cx.focus_handle(),
@@ -168,25 +184,37 @@ impl PackWindow {
         if self.busy {
             return;
         }
-        self.busy = true;
         self.archive = None;
         self.entries.clear();
-        window.focus(&self.open_focus, cx);
-        self.status = "Читаю содержимое…".into();
-        cx.notify();
+        self.total_bytes = 0;
+        window.focus(&self.cancel_focus, cx);
+        let (token, _) = self.start_job("Читаю содержимое…", cx);
         let input = path.clone();
-        let task = cx.background_spawn(async move { list(&input) });
+        let task = cx.background_spawn(async move {
+            let entries = list_with_cancel(&input, || token.load(Ordering::Relaxed))?;
+            let total = entries
+                .iter()
+                .filter(|entry| !entry.is_dir)
+                .fold(0u64, |sum, entry| sum.saturating_add(entry.size));
+            Ok::<_, io::Error>((entries, total))
+        });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
-            let _ = entity.update_in(cx, |this, _, cx| {
-                this.busy = false;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.finish_job();
+                window.focus(&this.open_focus, cx);
                 match result {
-                    Ok(entries) => {
-                        this.status = format!("Записей в архиве: {}", entries.len());
+                    Ok((entries, total)) => {
+                        this.total_bytes = total;
+                        this.status = format!(
+                            "Записей в архиве: {} · После распаковки {}",
+                            entries.len(),
+                            format_size(total)
+                        );
                         this.entries = entries;
                         this.archive = Some(path);
                     }
-                    Err(error) => this.status = format!("Не удалось открыть архив. {error}"),
+                    Err(error) => this.status = operation_error("Не удалось открыть архив", error),
                 }
                 cx.notify();
             });
@@ -235,14 +263,12 @@ impl PackWindow {
         let Some(path) = self.archive.clone() else {
             return;
         };
-        let Some(stem) = path.file_stem() else { return };
-        let destination = path.with_file_name(stem);
         window.focus(&self.cancel_focus, cx);
         let (token, progress) = self.start_job("Извлекаю файлы…", cx);
-        let output = destination.clone();
+        self.fraction = (self.total_bytes > 0).then_some(0.0);
         let task = cx.background_spawn(async move {
             let cancelled = || token.load(Ordering::Relaxed);
-            extract(&path, &output, cancelled, progress)
+            extract_beside(&path, cancelled, progress)
         });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
@@ -250,13 +276,13 @@ impl PackWindow {
                 window.focus(&this.extract_focus, cx);
                 this.finish_job();
                 this.status = match result {
-                    Ok(progress) => format!(
-                        "Извлечено файлов: {} · {}",
+                    Ok((progress, destination)) => format!(
+                        "Извлечено файлов: {} · Папка «{}»",
                         progress.files,
-                        destination.display()
+                        destination.file_name().unwrap_or_default().to_string_lossy()
                     ),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        "Папка уже существует. Переименуй ZIP или перемести его.".into()
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        "Извлечение отменено. Готовые файлы сохранены".into()
                     }
                     Err(error) => operation_error("Не удалось извлечь файлы", error),
                 };
@@ -282,6 +308,9 @@ impl PackWindow {
                 let _ = entity.update(cx, |this, cx| {
                     let Some(current) = &this.cancel else { return };
                     if Arc::ptr_eq(current, &job) && !job.load(Ordering::Relaxed) {
+                        if this.fraction.is_some() {
+                            this.fraction = Some(event.bytes as f32 / this.total_bytes as f32);
+                        }
                         this.status = format!(
                             "{status} Файлов: {} · {}",
                             event.files,
@@ -307,6 +336,7 @@ impl PackWindow {
     fn finish_job(&mut self) {
         self.busy = false;
         self.cancel = None;
+        self.fraction = None;
     }
 
     fn cancel_job(&mut self, cx: &mut Context<Self>) {
@@ -326,7 +356,7 @@ impl PackWindow {
                     .w_full()
                     .gap(px(f32::from(theme.tokens.metrics.gap_sm)))
                     .px(px(f32::from(theme.tokens.metrics.gap_md)))
-                    .child(div().min_w_0().flex_1().truncate().child(row.name.clone()))
+                    .child(entry_name(row))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -487,8 +517,29 @@ impl Render for PackWindow {
             }))
             .child(commands)
             .child(content)
+            .when_some(self.fraction, |view, fraction| {
+                view.child(theme.progress(fraction).flex_shrink_0())
+            })
             .child(theme.status_bar(self.status.clone(), "ZIP").flex_shrink_0())
     }
+}
+
+// Keep short extensions visible when the file name is wider than its column.
+fn entry_name(entry: &Entry) -> Div {
+    let name = &entry.name;
+    let suffix = Path::new(name)
+        .extension()
+        .and_then(|part| part.to_str())
+        .filter(|part| !entry.is_dir && !part.is_empty() && part.chars().count() <= 12);
+    let stem = suffix.map_or(name.as_str(), |part| &name[..name.len() - part.len() - 1]);
+    div()
+        .flex()
+        .min_w_0()
+        .flex_1()
+        .child(div().min_w_0().truncate().child(stem.to_owned()))
+        .when_some(suffix, |row, part| {
+            row.child(div().flex_shrink_0().child(format!(".{part}")))
+        })
 }
 
 fn button_state(focus: &FocusHandle, window: &Window, disabled: bool) -> Interaction {
@@ -531,10 +582,11 @@ fn command_button(
 }
 
 fn operation_error(label: &str, error: io::Error) -> String {
-    if error.kind() == io::ErrorKind::Interrupted {
-        "Операция отменена".into()
-    } else {
-        format!("{label}. {error}")
+    match error.kind() {
+        io::ErrorKind::Interrupted => "Операция отменена".into(),
+        io::ErrorKind::StorageFull => "Недостаточно места. Освободи место на диске и повтори".into(),
+        io::ErrorKind::PermissionDenied => "Нет доступа. Проверь права на файл и папку".into(),
+        _ => format!("{label}. {error}"),
     }
 }
 

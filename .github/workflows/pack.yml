@@ -17,32 +17,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
-      - run: cargo fmt --all -- --check
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - if: runner.os == 'Windows'
-        run: cargo build --locked --release -p pack-desktop
-      - if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+      - run: cargo fmt --all -- --check
+
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo build --locked --release -p pack-desktop
+      - uses: actions/upload-artifact@v4
         with:
           name: pack-windows-x64
           path: target/release/pack-desktop.exe
           if-no-files-found: error
 
       - name: Open a ZIP on the Windows desktop
-        if: runner.os == 'Windows'
         shell: powershell
         timeout-minutes: 2
         run: ./scripts/preview-window.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews"
-      - if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: pack-window
           path: previews/
           if-no-files-found: error
 
-
   installer:
-    needs: verify
+    needs: [verify, desktop]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/candidate/'))
     uses: ./.github/workflows/verify-setup.yml

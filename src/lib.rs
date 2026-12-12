@@ -24,9 +24,15 @@ pub struct Progress {
 }
 
 pub fn list(archive: &Path) -> io::Result<Vec<Entry>> {
+    list_with_cancel(archive, || false)
+}
+
+pub fn list_with_cancel(archive: &Path, cancelled: impl Fn() -> bool) -> io::Result<Vec<Entry>> {
+    check_cancelled(&cancelled)?;
     let mut zip = open(archive)?;
     (0..zip.len())
         .map(|index| {
+            check_cancelled(&cancelled)?;
             let item = zip.by_index_raw(index).map_err(zip_error)?;
             Ok(Entry {
                 name: item.name().map_err(zip_error)?.into_owned(),
@@ -43,9 +49,41 @@ pub fn extract(
     archive: &Path,
     destination: &Path,
     cancelled: impl Fn() -> bool,
-    mut progress: impl FnMut(Progress),
+    progress: impl FnMut(Progress),
 ) -> io::Result<Progress> {
+    unpack(archive, destination, false, cancelled, progress, free_space).map(|(stats, _)| stats)
+}
+
+/// The desktop command may select a new sibling. Explicit CLI paths always stay exact.
+pub fn extract_beside(
+    archive: &Path,
+    cancelled: impl Fn() -> bool,
+    progress: impl FnMut(Progress),
+) -> io::Result<(Progress, PathBuf)> {
+    let stem = archive
+        .file_stem()
+        .ok_or_else(|| invalid("У архива нет имени"))?;
+    unpack(
+        archive,
+        &archive.with_file_name(stem),
+        true,
+        cancelled,
+        progress,
+        free_space,
+    )
+}
+
+fn unpack(
+    archive: &Path,
+    destination: &Path,
+    allow_suffix: bool,
+    cancelled: impl Fn() -> bool,
+    mut progress: impl FnMut(Progress),
+    available: impl FnOnce(&Path) -> Option<u64>,
+) -> io::Result<(Progress, PathBuf)> {
+    check_cancelled(&cancelled)?;
     let mut zip = open(archive)?;
+    let mut required = 0u64;
     let mut paths = Vec::with_capacity(zip.len());
     let mut seen = HashSet::new();
     let mut files = HashSet::new();
@@ -74,6 +112,9 @@ pub fn extract(
             if directories.contains(&key) {
                 return Err(invalid("Папка в архиве используется как файл"));
             }
+            required = required
+                .checked_add(item.size())
+                .ok_or_else(|| invalid("Общий размер файлов превышает допустимый"))?;
             files.insert(key.clone());
         }
         if !seen.insert(key) {
@@ -83,7 +124,17 @@ pub fn extract(
     }
 
     check_cancelled(&cancelled)?;
-    fs::create_dir(destination)?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if available(parent).is_some_and(|bytes| bytes < required) {
+        return Err(io::Error::new(
+            ErrorKind::StorageFull,
+            "Недостаточно места для распаковки. Освободи место на диске",
+        ));
+    }
+    let destination = reserve_folder(destination, allow_suffix, &cancelled)?;
     let mut current = Progress::default();
     let mut buffer = vec![0; 128 * 1024];
     for (index, relative) in paths.into_iter().enumerate() {
@@ -95,9 +146,10 @@ pub fn extract(
             continue;
         }
 
-        let parent = target.parent().unwrap_or(destination);
+        let parent = target.parent().unwrap_or(&destination);
         fs::create_dir_all(parent)?;
         let mut temporary = NamedTempFile::new_in(parent)?;
+        let initial_bytes = current.bytes;
         transfer(
             &mut item,
             &mut temporary,
@@ -108,7 +160,10 @@ pub fn extract(
                 progress(current);
             },
         )?;
-        temporary.as_file().flush()?;
+        if current.bytes - initial_bytes != item.size() {
+            return Err(invalid("Размер извлечённого файла не совпадает с архивом"));
+        }
+        temporary.as_file().sync_data()?;
         check_cancelled(&cancelled)?;
         temporary
             .persist_noclobber(target)
@@ -116,7 +171,45 @@ pub fn extract(
         current.files += 1;
         progress(current);
     }
-    Ok(current)
+    Ok((current, destination))
+}
+
+// Claim the folder with a single filesystem operation. Never reuse an existing folder.
+fn reserve_folder(
+    base: &Path,
+    allow_suffix: bool,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<PathBuf> {
+    let name = base.file_name().ok_or_else(|| invalid("Нет имени папки"))?;
+    let mut path = base.to_owned();
+    for index in 2u64.. {
+        check_cancelled(cancelled)?;
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if allow_suffix && error.kind() == ErrorKind::AlreadyExists => {
+                let mut candidate = name.to_owned();
+                candidate.push(format!(" ({index})"));
+                path = base.with_file_name(candidate);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(invalid("Не удалось подобрать имя папки"))
+}
+
+// A missing estimate must not block network drives. Writes remain fallible.
+#[cfg(windows)]
+fn free_space(parent: &Path) -> Option<u64> {
+    let mut path = parent.canonicalize().ok()?;
+    path.push("");
+    native_fs::volume_space(&path)
+        .ok()
+        .map(|space| space.available_bytes)
+}
+
+#[cfg(not(windows))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
 }
 
 /// Create a ZIP beside the destination and publish it once writing succeeds.
@@ -313,4 +406,55 @@ fn zip_error(error: ZipError) -> io::Error {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_total_space_before_creating_the_destination() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("файлы");
+        fs::create_dir(&source)?;
+        fs::write(source.join("a"), [1; 16])?;
+        fs::write(source.join("b"), [2; 16])?;
+        let archive = temp.path().join("test.zip");
+        create(&[source], &archive, || false, |_| {})?;
+        let dest = temp.path().join("new");
+        let run = |bytes| unpack(&archive, &dest, false, || false, |_| {}, |_| Some(bytes));
+        assert_eq!(run(31).unwrap_err().kind(), ErrorKind::StorageFull);
+        assert!(!dest.exists());
+        assert_eq!(run(32)?.0.bytes, 32);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_available_space_on_the_windows_test_volume() {
+        assert!(free_space(&std::env::temp_dir()).is_some_and(|n| n > 0));
+    }
+
+    #[test]
+    fn a_failed_write_never_reports_an_unfinished_block() {
+        struct FullDisk;
+        impl Write for FullDisk {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut bytes = 0;
+        let result = transfer(
+            &mut &b"test"[..],
+            &mut FullDisk,
+            &mut [0; 8],
+            &|| false,
+            |n| bytes += n,
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::StorageFull);
+        assert_eq!(bytes, 0);
+    }
 }
