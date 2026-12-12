@@ -1,4 +1,8 @@
 #[cfg(windows)]
+#[expect(
+    clippy::zombie_processes,
+    reason = "The Windows desktop harness takes ownership by PID and closes Pack after verifying extraction"
+)]
 fn main() {
     use native_contracts::{
         Action,
