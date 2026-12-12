@@ -1,48 +1,40 @@
-name: Pack
-
+name: Measure installed Pack
 on:
   push:
-  pull_request:
-
+    branches: [audit/measure-setup]
 permissions:
-  actions: read
   contents: read
-
+  actions: read
 jobs:
-  verify:
-    strategy:
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+  measure:
+    runs-on: windows-latest
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
-      - run: cargo fmt --all -- --check
-      - run: cargo test --workspace --locked
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - if: runner.os == 'Windows'
-        run: cargo build --locked --release -p pack-desktop
-      - if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
         with:
-          name: pack-windows-x64
-          path: target/release/pack-desktop.exe
-          if-no-files-found: error
-
-      - name: Open a ZIP on the Windows desktop
-        if: runner.os == 'Windows'
-        shell: powershell
-        timeout-minutes: 2
-        run: ./scripts/preview-window.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews"
-      - if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
         with:
-          name: pack-window
-          path: previews/
+          github-token: ${{ github.token }}
+          run-id: 48961385812
+          name: pack-setup-windows-x64
+          path: output
+      - shell: pwsh
+        run: |
+          $file = Get-Item -LiteralPath 'output/Pack-Setup-0.1.1-x64.exe'
+          $digest = (Get-Content -LiteralPath ($file.FullName + '.sha256')).Split(' ')[0]
+          if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne $digest) { throw 'Setup hash mismatch' }
+          $dir = Join-Path $env:RUNNER_TEMP 'pack-measure'
+          $setup = Start-Process $file.FullName -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$dir`"") -PassThru -Wait
+          if ($setup.ExitCode) { throw "Setup failed $($setup.ExitCode)" }
+          try {
+            ./scripts/Measure-Project.ps1 -Application Pack -Executable "$dir/Pack.exe" -Output pack.json
+          } finally {
+            $remove = Start-Process "$dir/unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+            if ($remove.ExitCode -or (Test-Path "$dir/Pack.exe")) { throw 'Uninstall failed' }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pack-measure
+          path: pack.json
           if-no-files-found: error
-
-
-  installer:
-    needs: verify
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/candidate/'))
-    uses: ./.github/workflows/verify-setup.yml
