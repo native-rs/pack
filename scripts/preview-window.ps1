@@ -51,9 +51,21 @@ function Send-PackKey([byte]$Key) {
 }
 $timer = [Diagnostics.Stopwatch]::StartNew()
 if ($BridgeClient) {
-    $idText = & $BridgeClient $Executable $target
-    if ($LASTEXITCODE) { throw 'Bridge request failed' }
-    $process = Get-Process -Id ([int]$idText)
+    Write-Host "Sending ZIP through native-contracts"
+    $client = New-Object Diagnostics.Process
+    $client.StartInfo.FileName = $BridgeClient
+    $client.StartInfo.Arguments = ('"{0}" "{1}"' -f $Executable, $target)
+    $client.StartInfo.UseShellExecute = $false
+    $client.StartInfo.RedirectStandardOutput = $true
+    if (!$client.Start()) { throw 'Bridge client did not start' }
+    try {
+        $line = $client.StandardOutput.ReadLineAsync()
+        if (!$client.WaitForExit(12000)) { $client.Kill(); throw 'Bridge client timeout' }
+        if ($client.ExitCode -ne 0 -or !$line.Wait(1500)) { throw "Bridge client exit: $($client.ExitCode)" }
+        $appId = [int]$line.Result
+        Write-Host "Confirmed ZIP request in Pack PID $appId"
+        $process = Get-Process -Id $appId
+    } finally { $client.Dispose() }
 } elseif ($NativeRequest) {
     $payload = @{
         protocol = @{ major = 1; minor = 0 }
@@ -69,11 +81,14 @@ if ($BridgeClient) {
     $process.StartInfo.Arguments = '--native-request'
     $process.StartInfo.UseShellExecute = $false
     $process.StartInfo.RedirectStandardInput = $true
+    $process.StartInfo.RedirectStandardOutput = $true
+    $process.StartInfo.StandardInputEncoding = New-Object System.Text.UTF8Encoding($false)
     if (!$process.Start()) { throw 'Pack did not start' }
     $stream = $process.StandardInput.BaseStream
     $stream.Write([BitConverter]::GetBytes([int]$bytes.Length), 0, 4)
     $stream.Write($bytes, 0, $bytes.Length)
     $stream.Close()
+    if (($process.StandardOutput.ReadLine() | ConvertFrom-Json).status -ne 'accepted') { throw 'Pack rejected the request' }
 } else {
     $process = Start-Process -FilePath $Executable -ArgumentList ('"' + $target + '"') -PassThru
 }
