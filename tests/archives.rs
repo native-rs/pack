@@ -129,3 +129,57 @@ fn cancellation_keeps_only_completed_files() -> std::io::Result<()> {
     assert_eq!(fs::read_dir(output)?.count(), 1);
     Ok(())
 }
+
+#[test]
+fn retry_uses_a_new_folder_and_never_touches_existing_entries() -> std::io::Result<()> {
+    use native_pack::extract_beside;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("итог.txt");
+    fs::write(&source, b"new")?;
+    let archive = temp.path().join("Отчёт.zip");
+    create(&[source], &archive, || false, |_| {})?;
+    let (_, first) = extract_beside(&archive, || false, |_| {})?;
+    assert_eq!(first, temp.path().join("Отчёт"));
+    fs::write(first.join("итог.txt"), b"mine")?;
+    let existing = temp.path().join("Отчёт (2)");
+    fs::write(&existing, b"old")?;
+    let (_, retry) = extract_beside(&archive, || false, |_| {})?;
+    assert_eq!(retry, temp.path().join("Отчёт (3)"));
+    assert_eq!(fs::read(first.join("итог.txt"))?, b"mine");
+    assert_eq!(fs::read(existing)?, b"old");
+    assert_eq!(fs::read(retry.join("итог.txt"))?, b"new");
+    Ok(())
+}
+
+#[test]
+fn stops_while_listing_names() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("first.txt");
+    fs::write(&source, b"data")?;
+    let archive = temp.path().join("test.zip");
+    create(&[source], &archive, || false, |_| {})?;
+    let started = Cell::new(false);
+    let result = native_pack::list_with_cancel(&archive, || started.replace(true));
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+    Ok(())
+}
+
+#[test]
+fn a_large_directory_preserves_long_names_and_extensions() -> std::io::Result<()> {
+    use std::fs::File;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let temp = tempfile::tempdir()?;
+    let archive = temp.path().join("test.zip");
+    let mut writer = ZipWriter::new(File::create(&archive)?);
+    let prefix = "Отчёт ".repeat(18);
+    for n in 0..10_000 {
+        writer
+            .start_file(format!("{prefix}{n}.csv"), SimpleFileOptions::default())
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    let entries = list(&archive)?;
+    assert_eq!(entries.len(), 10_000);
+    assert_eq!(entries[9999].name, format!("{prefix}9999.csv"));
+    Ok(())
+}

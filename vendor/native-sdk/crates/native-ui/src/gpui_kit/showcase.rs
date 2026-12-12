@@ -52,8 +52,8 @@ impl Render for ShowcaseView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = NativeTheme::new(self.scheme);
         let toggle_label = match self.scheme {
-            ColorScheme::Light => "Dark",
-            ColorScheme::Dark => "Light",
+            ColorScheme::Light => "Тёмная тема",
+            ColorScheme::Dark => "Светлая тема",
         };
         let theme_focused = self.theme_focus.is_focused(window);
         let compact_focused = self.compact_focus.is_focused(window);
@@ -62,41 +62,39 @@ impl Render for ShowcaseView {
             .window_surface()
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
-                    "tab" => window.focus_next(cx),
-                    "enter" | "space" if this.theme_focus.is_focused(window) => {
-                        this.toggle_scheme(cx)
-                    }
-                    "enter" | "space" if this.compact_focus.is_focused(window) => {
-                        this.toggle_compact(cx)
-                    }
-                    _ => {}
+                // GPUI already synthesizes clicks on Enter and Space release.
+                if event.keystroke.key == "tab" {
+                    let backwards = event.keystroke.modifiers.shift;
+                    let next = if this.theme_focus.is_focused(window)
+                        || (backwards && this.root_focus.is_focused(window))
+                    {
+                        &this.compact_focus
+                    } else {
+                        &this.theme_focus
+                    };
+                    window.focus(next, cx);
+                    cx.stop_propagation();
+                    cx.notify();
                 }
             }))
             .child(
                 theme
                     .titlebar("native.", Some("Набор компонентов".into()))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(theme.kbd_chip("Ctrl+K"))
-                            .child(
-                                theme
-                                    .button(
-                                        Button::Quiet,
-                                        Interaction {
-                                            keyboard_focus: theme_focused,
-                                            ..Default::default()
-                                        },
-                                        toggle_label,
-                                    )
-                                    .id("theme-toggle")
-                                    .track_focus(&self.theme_focus)
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_scheme(cx))),
-                            ),
+                        div().flex().items_center().gap(px(8.0)).child(
+                            theme
+                                .button(
+                                    Button::Quiet,
+                                    Interaction {
+                                        keyboard_focus: theme_focused,
+                                        ..Default::default()
+                                    },
+                                    toggle_label,
+                                )
+                                .id("theme-toggle")
+                                .track_focus(&self.theme_focus)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_scheme(cx))),
+                        ),
                     ),
             )
             .child(
