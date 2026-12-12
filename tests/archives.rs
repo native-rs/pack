@@ -92,7 +92,9 @@ fn rejects_file_folder_conflicts_before_writing() -> std::io::Result<()> {
         let archive = temp.path().join("conflict.zip");
         let mut writer = ZipWriter::new(File::create(&archive)?);
         for name in names {
-            writer.start_file(name, SimpleFileOptions::default()).unwrap();
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
             writer.write_all(b"test")?;
         }
         writer.finish().unwrap();
