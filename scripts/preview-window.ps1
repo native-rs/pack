@@ -14,12 +14,14 @@ public static class NativePreview {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out Rect r, int size);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
 }
 '@
 [void][NativePreview]::SetProcessDPIAware()
 $work = Join-Path $env:RUNNER_TEMP ("native-ui-" + [guid]::NewGuid())
-$source = Join-Path $work 'Проект'
+$source = Join-Path $work 'Вложения'
 New-Item -ItemType Directory -Force $source, $Output | Out-Null
 New-Item -ItemType Directory (Join-Path $source 'Исходники') | Out-Null
 Set-Content (Join-Path $source 'Смета.csv') "Название,Количество"
@@ -29,6 +31,14 @@ $target = $source
 if (!$Folder) {
     $target = Join-Path $work 'Проект.zip'
     Compress-Archive -Path (Join-Path $source '*') -DestinationPath $target
+}
+function Send-PackKey([byte]$Key) {
+    if ([NativePreview]::GetForegroundWindow() -ne $handle) { throw 'Pack lost focus' }
+    [NativePreview]::keybd_event($Key, 0, 0, [UIntPtr]::Zero)
+    try { Start-Sleep -Milliseconds 70 } finally {
+        [NativePreview]::keybd_event($Key, 0, 2, [UIntPtr]::Zero)
+    }
+    Start-Sleep -Milliseconds 350
 }
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $process = Start-Process -FilePath $Executable -ArgumentList ('"' + $target + '"') -PassThru
@@ -70,6 +80,25 @@ try {
         Height = $height
         BinarySha256 = (Get-FileHash -LiteralPath $Executable).Hash
     } | ConvertTo-Json | Set-Content (Join-Path $Output 'sample.json')
+    if (!$Folder) {
+        # The first command is focused on startup. Move to Create, then Extract.
+        Send-PackKey 9
+        Send-PackKey 9
+        Send-PackKey 13
+        $destination = Join-Path $work 'Проект'
+        $files = @(Get-ChildItem -LiteralPath $source -File)
+        for ($i = 0; $i -lt 100; $i++) {
+            if (@(Get-ChildItem $destination -File -ErrorAction SilentlyContinue).Count -eq $files.Count) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        foreach ($file in $files) {
+            $copy = Join-Path $destination $file.Name
+            if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
+                throw 'Extracted file mismatch'
+            }
+        }
+        Write-Host "Extracted and verified $($files.Count) files via Tab, Tab, Enter."
+    }
 } finally {
     if (!$process.HasExited) {
         [void]$process.CloseMainWindow()

@@ -475,23 +475,12 @@ impl Render for PackWindow {
             .window_surface()
             .bg(gpui_rgb(theme.tokens.colors.canvas))
             .track_focus(&self.focus)
+            // GPUI activates focused buttons on Enter and Space release.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
                     "o" if event.keystroke.modifiers.control => this.choose_archive(window, cx),
-                    "enter" | "space" if this.open_focus.is_focused(window) => {
-                        this.choose_archive(window, cx)
-                    }
-                    "enter" | "space" if this.create_focus.is_focused(window) => {
-                        this.choose_sources(window, cx)
-                    }
-                    "enter" | "space" if this.extract_focus.is_focused(window) => {
-                        this.extract_archive(window, cx)
-                    }
-                    "enter" | "space" if this.cancel_focus.is_focused(window) => {
-                        this.cancel_job(cx)
-                    }
                     "escape" => this.cancel_job(cx),
                     _ => {}
                 }
