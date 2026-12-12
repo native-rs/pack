@@ -7,7 +7,7 @@
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="media/pack-icon-dark.svg"><img src="media/pack-icon-light.svg" width="24" height="24" alt=""></picture> Открой архив и сразу увидишь, что внутри. Собери файлы в один архив для отправки или распакуй полученный архив в соседнюю папку.
 
-**[Pack 0.1.0 для Windows 11 x64 · только ZIP](https://github.com/native-rs/pack/releases/download/v0.1.0-preview/Pack-Setup-0.1.0-x64.exe)** · [Сообщить о проблеме](https://github.com/native-rs/pack/issues/new)
+**[Скачать Pack 0.3.0 Preview для Windows 11 x64](https://github.com/native-rs/pack/releases/download/v0.3.0/Pack-Preview-Setup-0.3.0-x64.exe)** · [SHA-256](https://github.com/native-rs/pack/releases/download/v0.3.0/Pack-Preview-Setup-0.3.0-x64.exe.sha256) · [Все выпуски](https://github.com/native-rs/pack/releases) · [Сообщить о проблеме](https://github.com/native-rs/pack/issues/new)
 
 ## Pack 0.3.0 Preview
 
