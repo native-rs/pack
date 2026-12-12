@@ -2,7 +2,9 @@ name: Pack
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   actions: read
@@ -16,7 +18,7 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -25,10 +27,10 @@ jobs:
   desktop:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo build --locked --release -p pack-desktop --bins --example bridge_client
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: pack-windows-x64
@@ -45,14 +47,86 @@ jobs:
         shell: powershell
         timeout-minutes: 2
         run: ./scripts/preview-window.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews/request" -BridgeClient "$pwd/target/release/examples/bridge_client.exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: pack-window
           path: previews/
           if-no-files-found: error
 
+      - name: Package native. Preview
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
+          if (!$version) { throw 'No Cargo package version' }
+          $compiler = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path $compiler)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          New-Item dist/packages -ItemType Directory -Force | Out-Null
+          $stage = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/preview-files"
+          Copy-Item target/release/pack-desktop.exe "$stage/Pack.exe"
+          Copy-Item installer/art/pack.ico "$stage/app.ico"
+          Copy-Item installer/gpui-apache.txt "$stage/gpui-apache.txt"
+          & $compiler /V2 /DAPP=Pack "/DVER=$version" /DEXE=Pack.exe "/DSRC=$stage" "/DSUMMARY=Архиватор" scripts/client-preview.nsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $asset = Get-Item "dist/packages/Pack-Preview-Setup-$version-x64.exe"
+          if (!$asset.Length) { throw 'Empty installer' }
+      - uses: actions/upload-artifact@v5
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: preview-setup
+          path: dist/packages/Pack-Preview-Setup-*-x64.exe
+          if-no-files-found: error
+
   installer:
     needs: [verify, desktop]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/candidate/'))
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/verify-setup.yml
+
+  preview:
+    needs: installer
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: preview-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: preview-setup
+          path: publish
+      - name: Publish verified Windows Preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          cd publish
+          asset="Pack-Preview-Setup-${version}-x64.exe"
+          test -s "$asset"
+          sha256sum "$asset" > "$asset.sha256"
+          sha256sum -c "$asset.sha256"
+          if gh release view "$tag" --json isDraft,isPrerelease,assets > "$RUNNER_TEMP/existing.json"; then
+            jq -e --arg file "$asset" '.isPrerelease and (.isDraft | not) and (.assets | map(.name) | index($file) != null and index($file + ".sha256") != null)' "$RUNNER_TEMP/existing.json"
+            echo "Version already published. Existing assets kept."
+            exit 0
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          fi
+          gh release create "$tag" "$asset" "$asset.sha256" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Pack $version Preview" --notes "Windows 11 x64. Установщик $asset и контрольная сумма SHA-256."
+          gh release view "$tag" --json url,assets,isPrerelease

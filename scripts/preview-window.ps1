@@ -140,7 +140,8 @@ try {
             $before = (Get-FileHash -LiteralPath $existing).Hash
             $destination = Join-Path $work 'Проект (2)'
         }
-        # The first command is focused on startup. Move to Create, then Extract.
+        # The first command is focused on startup. Move through Files and Folders to Extract.
+        Send-PackKey 9
         Send-PackKey 9
         Send-PackKey 9
         Send-PackKey 13
@@ -158,7 +159,7 @@ try {
         if (($NativeRequest -or $BridgeClient) -and (Get-FileHash -LiteralPath $existing).Hash -ne $before) {
             throw 'The original destination changed'
         }
-        Write-Host "Extracted and verified $($files.Count) files via Tab, Tab, Enter."
+        Write-Host "Extracted and verified $($files.Count) files via Tab, Tab, Tab, Enter."
     }
 } finally {
     if (!$process.HasExited) {
