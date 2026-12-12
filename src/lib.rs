@@ -1,4 +1,52 @@
-//! ZIP operations shared by the Pack window and the command-line interface.
+//! Archive operations shared by the Pack window and the command-line interface.
+mod containers;
+mod tar_io;
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter, encoder_options::Lzma2Options};
+mod parallel;
+use std::io::Seek;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Zip,
+    Tar,
+    TarGz,
+    Seven,
+    Rar,
+}
+impl Format {
+    pub fn from_path(p: &Path) -> Option<Self> {
+        let name = p.file_name()?.to_str()?.to_ascii_lowercase();
+        [
+            (".tar.gz", Self::TarGz),
+            (".tgz", Self::TarGz),
+            (".tar", Self::Tar),
+            (".zip", Self::Zip),
+            (".7z", Self::Seven),
+            (".rar", Self::Rar),
+        ]
+        .into_iter()
+        .find(|(ext, _)| name.len() > ext.len() && name.ends_with(ext))
+        .map(|(_, format)| format)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zip => "ZIP",
+            Self::Seven => "7z",
+            Self::Rar => "RAR",
+            Self::Tar => "TAR",
+            Self::TarGz => "TAR.GZ",
+        }
+    }
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Zip => ".zip",
+            Self::Seven => ".7z",
+            Self::Rar => ".rar",
+            Self::Tar => ".tar",
+            Self::TarGz => ".tar.gz",
+        }
+    }
+}
 
 use std::{
     collections::HashSet,
@@ -29,6 +77,27 @@ pub fn list(archive: &Path) -> io::Result<Vec<Entry>> {
 
 pub fn list_with_cancel(archive: &Path, cancelled: impl Fn() -> bool) -> io::Result<Vec<Entry>> {
     check_cancelled(&cancelled)?;
+    if let Some(fmt @ (Format::Seven | Format::Rar)) = Format::from_path(archive) {
+        let mut entries = Vec::new();
+        containers::visit(&mut File::open(archive)?, fmt, &cancelled, |e| {
+            entries.push(e);
+            Ok(())
+        })?;
+        return Ok(entries);
+    }
+    if let Some(fmt @ (Format::Tar | Format::TarGz)) = Format::from_path(archive) {
+        let mut entries = Vec::new();
+        tar_io::walk(
+            &mut File::open(archive)?,
+            fmt == Format::TarGz,
+            &cancelled,
+            |entry, _| {
+                entries.push(entry);
+                Ok(())
+            },
+        )?;
+        return Ok(entries);
+    }
     let mut zip = open(archive)?;
     (0..zip.len())
         .map(|index| {
@@ -60,7 +129,16 @@ pub fn extract_beside(
     cancelled: impl Fn() -> bool,
     progress: impl FnMut(Progress),
 ) -> io::Result<(Progress, PathBuf)> {
-    let stem = archive
+    let base = if Format::from_path(archive) == Some(Format::TarGz)
+        && archive
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("gz"))
+    {
+        archive.with_extension("")
+    } else {
+        archive.to_path_buf()
+    };
+    let stem = base
         .file_stem()
         .ok_or_else(|| invalid("У архива нет имени"))?;
     unpack(
@@ -82,45 +160,67 @@ fn unpack(
     available: impl FnOnce(&Path) -> Option<u64>,
 ) -> io::Result<(Progress, PathBuf)> {
     check_cancelled(&cancelled)?;
-    let mut zip = open(archive)?;
+    let mut input = File::open(archive)?;
+    let fmt = Format::from_path(archive).unwrap_or(Format::Zip);
+    let mut zip = if fmt == Format::Zip {
+        Some(ZipArchive::new(input.try_clone()?).map_err(zip_error)?)
+    } else {
+        None
+    };
     let mut required = 0u64;
-    let mut paths = Vec::with_capacity(zip.len());
-    let mut seen = HashSet::new();
-    let mut files = HashSet::new();
-    let mut directories = HashSet::new();
-    for index in 0..zip.len() {
-        check_cancelled(&cancelled)?;
-        let item = zip.by_index_raw(index).map_err(zip_error)?;
-        let name = item.name().map_err(zip_error)?;
-        let relative = relative_path(&name)?;
-        if item
-            .unix_mode()
-            .is_some_and(|mode| mode & 0o170000 == 0o120000)
-        {
-            return Err(invalid("Символьные ссылки в архиве не поддерживаются"));
-        }
-        let key = relative.to_string_lossy().to_lowercase();
-        // Check both entry orders before creating any output on disk.
-        for ancestor in relative.ancestors().skip(1) {
-            let parent = ancestor.to_string_lossy().to_lowercase();
-            if files.contains(&parent) {
-                return Err(invalid("Файл в архиве используется как папка"));
+    let mut paths = Vec::new();
+    {
+        let mut seen = HashSet::new();
+        let mut files = HashSet::new();
+        let mut directories = HashSet::new();
+        let mut plan = |entry: Entry| -> io::Result<()> {
+            let relative = relative_path(&entry.name)?;
+            let key = relative.to_string_lossy().to_lowercase();
+            for ancestor in relative.ancestors().skip(1) {
+                let parent = ancestor.to_string_lossy().to_lowercase();
+                if files.contains(&parent) {
+                    return Err(invalid("Файл в архиве используется как папка"));
+                }
+                directories.insert(parent);
             }
-            directories.insert(parent);
-        }
-        if !item.is_dir() {
-            if directories.contains(&key) {
-                return Err(invalid("Папка в архиве используется как файл"));
+            if !entry.is_dir {
+                if directories.contains(&key) {
+                    return Err(invalid("Папка в архиве используется как файл"));
+                }
+                required = required
+                    .checked_add(entry.size)
+                    .ok_or_else(|| invalid("Общий размер файлов превышает допустимый"))?;
+                files.insert(key.clone());
             }
-            required = required
-                .checked_add(item.size())
-                .ok_or_else(|| invalid("Общий размер файлов превышает допустимый"))?;
-            files.insert(key.clone());
+            if !seen.insert(key) {
+                return Err(invalid("В архиве есть совпадающие имена"));
+            }
+            paths.push((relative, entry.is_dir, entry.size));
+            Ok(())
+        };
+        if let Some(zip) = zip.as_mut() {
+            for index in 0..zip.len() {
+                check_cancelled(&cancelled)?;
+                let item = zip.by_index_raw(index).map_err(zip_error)?;
+                if item
+                    .unix_mode()
+                    .is_some_and(|mode| mode & 0o170000 == 0o120000)
+                {
+                    return Err(invalid("Символьные ссылки в архиве не поддерживаются"));
+                }
+                plan(Entry {
+                    name: item.name().map_err(zip_error)?.into_owned(),
+                    size: item.size(),
+                    is_dir: item.is_dir(),
+                })?;
+            }
+        } else if matches!(fmt, Format::Rar | Format::Seven) {
+            containers::visit(&mut input, fmt, &cancelled, plan)?;
+        } else {
+            tar_io::walk(&mut input, fmt == Format::TarGz, &cancelled, |entry, _| {
+                plan(entry)
+            })?;
         }
-        if !seen.insert(key) {
-            return Err(invalid("В архиве есть совпадающие имена"));
-        }
-        paths.push(relative);
     }
 
     check_cancelled(&cancelled)?;
@@ -137,21 +237,27 @@ fn unpack(
     let destination = reserve_folder(destination, allow_suffix, &cancelled)?;
     let mut current = Progress::default();
     let mut buffer = vec![0; 128 * 1024];
-    for (index, relative) in paths.into_iter().enumerate() {
+    let mut paths = paths.into_iter();
+    let mut write_entry = |item: &mut dyn Read, entry: Option<Entry>| -> io::Result<()> {
         check_cancelled(&cancelled)?;
-        let mut item = zip.by_index(index).map_err(zip_error)?;
-        let target = destination.join(relative);
-        if item.is_dir() {
-            fs::create_dir_all(&target)?;
-            continue;
+        let (relative, dir, size) = paths.next().ok_or_else(|| invalid("Архив изменился"))?;
+        if let Some(entry) = entry
+            && (entry.is_dir != dir
+                || entry.size != size
+                || relative_path(&entry.name)? != relative)
+        {
+            return Err(invalid("Архив изменился"));
         }
-
+        let target = destination.join(relative);
+        if dir {
+            return fs::create_dir_all(&target);
+        }
         let parent = target.parent().unwrap_or(&destination);
         fs::create_dir_all(parent)?;
         let mut temporary = NamedTempFile::new_in(parent)?;
         let initial_bytes = current.bytes;
         transfer(
-            &mut item,
+            &mut item.take(size.saturating_add(1)),
             &mut temporary,
             &mut buffer,
             &cancelled,
@@ -160,7 +266,7 @@ fn unpack(
                 progress(current);
             },
         )?;
-        if current.bytes - initial_bytes != item.size() {
+        if current.bytes - initial_bytes != size {
             return Err(invalid("Размер извлечённого файла не совпадает с архивом"));
         }
         temporary.as_file().sync_data()?;
@@ -170,6 +276,24 @@ fn unpack(
             .map_err(|error| error.error)?;
         current.files += 1;
         progress(current);
+        Ok(())
+    };
+    if let Some(mut zip) = zip.take() {
+        for i in 0..zip.len() {
+            let mut item = zip.by_index(i).map_err(zip_error)?;
+            write_entry(&mut item, None)?;
+        }
+    } else if matches!(fmt, Format::Rar | Format::Seven) {
+        input.rewind()?;
+        containers::decode(&mut input, fmt, &cancelled, &mut write_entry)?;
+    } else {
+        input.rewind()?;
+        tar_io::walk(&mut input, fmt == Format::TarGz, &cancelled, |e, reader| {
+            write_entry(reader, Some(e))
+        })?;
+    }
+    if paths.len() != 0 {
+        return Err(invalid("Архив изменился"));
     }
     Ok((current, destination))
 }
@@ -212,7 +336,7 @@ fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
-/// Create a ZIP beside the destination and publish it once writing succeeds.
+/// Create an archive beside the destination and publish it once writing succeeds.
 pub fn create(
     sources: &[PathBuf],
     destination: &Path,
@@ -256,51 +380,150 @@ pub fn create(
     }
     queue.reverse();
     let mut temporary = NamedTempFile::new_in(parent)?;
-    let mut zip = ZipWriter::new(temporary.as_file_mut());
     let mut current = Progress::default();
-    let mut buffer = vec![0; 128 * 1024];
-    let mut seen = HashSet::new();
-    while let Some((source, entry_name)) = queue.pop() {
-        check_cancelled(&cancelled)?;
-        if !seen.insert(entry_name.to_lowercase()) {
-            return Err(invalid("У выбранных файлов или папок совпадают имена"));
+    {
+        enum Output<'a> {
+            Zip(Box<ZipWriter<&'a mut File>>),
+            Tar(tar_io::Writer<'a>),
+            Seven(Box<ArchiveWriter<&'a mut File>>),
         }
-        let metadata = source.symlink_metadata()?;
-        if metadata.is_dir() {
-            zip.add_directory(format!("{entry_name}/"), SimpleFileOptions::default())
-                .map_err(zip_error)?;
-            let mut children = Vec::new();
-            for child in fs::read_dir(source)? {
-                check_cancelled(&cancelled)?;
-                let child = child?;
-                let child_name = child.file_name();
-                let child_name = child_name
-                    .to_str()
-                    .ok_or_else(|| invalid("Имя файла не поддерживается"))?;
-                validate_file_name(child_name)?;
-                children.push((child.path(), format!("{entry_name}/{child_name}")));
+        let mut writer = match Format::from_path(destination).unwrap_or(Format::Zip) {
+            Format::Zip => Output::Zip(Box::new(ZipWriter::new(temporary.as_file_mut()))),
+            Format::Rar => return Err(invalid("RAR доступен только для чтения")),
+            Format::Seven => {
+                let mut seven =
+                    ArchiveWriter::new(temporary.as_file_mut()).map_err(io::Error::other)?;
+                seven.set_content_methods(vec![Lzma2Options::from_level(1).into()]);
+                Output::Seven(Box::new(seven))
             }
-            children.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-            queue.extend(children);
-        } else if metadata.is_file() {
-            let method = compression_method(&source);
-            let options = SimpleFileOptions::default()
-                .compression_method(method)
-                .large_file(metadata.len() >= 0xFFFF_0000);
-            let mut input = File::open(source)?;
-            zip.start_file(entry_name, options).map_err(zip_error)?;
-            transfer(&mut input, &mut zip, &mut buffer, &cancelled, |bytes| {
-                current.bytes += bytes;
+            fmt => Output::Tar(tar_io::Writer::new(
+                temporary.as_file_mut(),
+                fmt == Format::TarGz,
+            )),
+        };
+
+        let mut buffer = vec![0; 128 * 1024];
+        let mut seen = HashSet::new();
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        while !queue.is_empty() {
+            let output = match &mut writer {
+                Output::Zip(zip) => Some(parallel::Destination::Zip(zip)),
+                Output::Seven(seven) => Some(parallel::Destination::Seven(seven)),
+                Output::Tar(_) => None,
+            };
+            if let Some(output) = output
+                && parallel::batch(
+                    &mut queue,
+                    &mut seen,
+                    output,
+                    &mut current,
+                    &cancelled,
+                    &mut progress,
+                    workers,
+                )?
+            {
+                continue;
+            }
+            let (source, entry_name) = queue.pop().unwrap();
+            check_cancelled(&cancelled)?;
+            if !seen.insert(entry_name.to_lowercase()) {
+                return Err(invalid("У выбранных файлов или папок совпадают имена"));
+            }
+            let metadata = source.symlink_metadata()?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x400 != 0 {
+                    return Err(invalid(
+                        "Ссылки и точки повторной обработки не поддерживаются",
+                    ));
+                }
+            }
+            if metadata.is_dir() {
+                match &mut writer {
+                    Output::Zip(zip) => {
+                        zip.add_directory(format!("{entry_name}/"), SimpleFileOptions::default())
+                            .map_err(zip_error)?;
+                    }
+                    Output::Seven(seven) => {
+                        seven
+                            .push_archive_entry(
+                                ArchiveEntry::new_directory(&entry_name),
+                                None::<io::Empty>,
+                            )
+                            .map_err(io::Error::other)?;
+                    }
+                    Output::Tar(tar) => tar.add(&entry_name, &metadata, io::empty())?,
+                }
+                let mut children = Vec::new();
+                for child in fs::read_dir(source)? {
+                    check_cancelled(&cancelled)?;
+                    let child = child?;
+                    let child_name = child.file_name();
+                    let child_name = child_name
+                        .to_str()
+                        .ok_or_else(|| invalid("Имя файла не поддерживается"))?;
+                    validate_file_name(child_name)?;
+                    children.push((child.path(), format!("{entry_name}/{child_name}")));
+                }
+                children.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                queue.extend(children);
+            } else if metadata.is_file() {
+                let mut report = |bytes| {
+                    current.bytes += bytes;
+                    progress(current);
+                };
+                match &mut writer {
+                    Output::Zip(zip) => {
+                        let options = SimpleFileOptions::default()
+                            .compression_method(compression_method(&source))
+                            .large_file(metadata.len() >= 0xFFFF_0000);
+                        let mut input = File::open(source)?;
+                        zip.start_file(entry_name, options).map_err(zip_error)?;
+                        transfer(&mut input, zip, &mut buffer, &cancelled, &mut report)?;
+                    }
+                    Output::Seven(seven) => {
+                        let reader = tar_io::Meter {
+                            input: File::open(source)?.take(metadata.len()),
+                            cancelled: &cancelled,
+                            progress: &mut report,
+                        };
+                        let result = seven
+                            .push_archive_entry(ArchiveEntry::new_file(&entry_name), Some(reader));
+                        check_cancelled(&cancelled)?;
+                        if result.map_err(io::Error::other)?.size() != metadata.len() {
+                            return Err(invalid("Исходный файл изменился"));
+                        }
+                    }
+                    Output::Tar(tar) => {
+                        let reader = tar_io::Meter {
+                            input: File::open(source)?.take(metadata.len()),
+                            cancelled: &cancelled,
+                            progress: &mut report,
+                        };
+                        let result = tar.add(&entry_name, &metadata, reader);
+                        check_cancelled(&cancelled)?;
+                        result?;
+                    }
+                }
+                current.files += 1;
                 progress(current);
-            })?;
-            current.files += 1;
-            progress(current);
-        } else {
-            return Err(invalid("Поддерживаются только обычные файлы и папки"));
+            } else {
+                return Err(invalid("Поддерживаются только обычные файлы и папки"));
+            }
+        }
+
+        match writer {
+            Output::Zip(zip) => {
+                zip.finish().map_err(zip_error)?;
+            }
+            Output::Seven(seven) => {
+                seven.finish()?;
+            }
+            Output::Tar(tar) => tar.finish()?,
         }
     }
-
-    zip.finish().map_err(zip_error)?.sync_all()?;
+    temporary.as_file().sync_all()?;
     check_cancelled(&cancelled)?;
     temporary
         .persist_noclobber(destination)
