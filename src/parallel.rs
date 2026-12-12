@@ -1,4 +1,4 @@
-//! Independent deflate streams, joined in input order. Oversize entries stream
+//! Bounded ZIP chunks and solid 7z blocks, joined in input order. Oversize entries stream
 //! through the ordinary writer. Do not retain file handles for a whole tree.
 use super::*;
 use std::io::Cursor;
@@ -6,7 +6,35 @@ const CHUNK: u64 = 4 * 1024 * 1024;
 const MAX_GROUP: usize = 64;
 type Job = (PathBuf, String, u64);
 
-fn compress(batch: Vec<Job>) -> io::Result<(ZipArchive<Cursor<Vec<u8>>>, u64, u64)> {
+use sevenz_rust2::{PreparedBlock, SourceReader, prepare_block};
+pub(super) enum Destination<'a, 'b> {
+    Zip(&'a mut ZipWriter<&'b mut File>),
+    Seven(&'a mut ArchiveWriter<&'b mut File>),
+}
+enum Block {
+    Zip(ZipArchive<Cursor<Vec<u8>>>),
+    Seven(PreparedBlock),
+}
+fn solid(batch: Vec<Job>) -> io::Result<(Block, u64, u64)> {
+    let mut files = Vec::with_capacity(batch.len());
+    let mut readers = Vec::with_capacity(batch.len());
+    let count = batch.len() as u64;
+    let mut total = 0;
+    for (path, name, len) in batch {
+        let mut data = Vec::with_capacity(len as usize + 1);
+        File::open(path)?.take(len + 1).read_to_end(&mut data)?;
+        if data.len() as u64 != len {
+            return Err(invalid("Исходный файл изменился"));
+        }
+        files.push(ArchiveEntry::new_file(&name));
+        readers.push(SourceReader::new(Cursor::new(data)));
+        total += len;
+    }
+    let methods = std::sync::Arc::new(vec![Lzma2Options::from_level(0).into()]);
+    let block = prepare_block(methods, files, readers).map_err(io::Error::other)?;
+    Ok((Block::Seven(block), total, count))
+}
+fn compress(batch: Vec<Job>) -> io::Result<(Block, u64, u64)> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let mut bytes = 0;
     let count = batch.len() as u64;
@@ -25,13 +53,17 @@ fn compress(batch: Vec<Job>) -> io::Result<(ZipArchive<Cursor<Vec<u8>>>, u64, u6
         }
         bytes += read;
     }
-    Ok((zip.finish_into_readable().map_err(zip_error)?, bytes, count))
+    Ok((
+        Block::Zip(zip.finish_into_readable().map_err(zip_error)?),
+        bytes,
+        count,
+    ))
 }
 
 pub(super) fn batch(
     queue: &mut Vec<(PathBuf, String)>,
     seen: &mut HashSet<String>,
-    zip: &mut ZipWriter<&mut File>,
+    mut output: Destination<'_, '_>,
     current: &mut Progress,
     cancelled: &impl Fn() -> bool,
     progress: &mut impl FnMut(Progress),
@@ -40,16 +72,18 @@ pub(super) fn batch(
     if workers < 2 || queue.len() < 2 {
         return Ok(false);
     }
+    let seven = matches!(output, Destination::Seven(_));
+    let max_group = if seven { 128 } else { MAX_GROUP };
     let mut batches = Vec::new();
     let mut index = queue.len();
     for _ in 0..workers {
         let mut group = Vec::new();
         let mut size = 0;
-        while index > 0 && group.len() < MAX_GROUP.min(queue.len().div_ceil(workers)) {
+        while index > 0 && group.len() < max_group.min(queue.len().div_ceil(workers)) {
             check_cancelled(cancelled)?;
             let (path, name) = &queue[index - 1];
             let meta = path.symlink_metadata()?;
-            if !meta.is_file() || meta.len() > CHUNK - size {
+            if !meta.is_file() || meta.len() > CHUNK - size || (seven && meta.len() == 0) {
                 break;
             }
             #[cfg(windows)]
@@ -80,14 +114,26 @@ pub(super) fn batch(
     std::thread::scope(|scope| -> io::Result<()> {
         let mut tasks = Vec::new();
         for group in batches {
-            tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || compress(group))?);
+            tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                if seven { solid(group) } else { compress(group) }
+            })?);
         }
         for task in tasks {
             let (archive, bytes, count) = task
                 .join()
                 .map_err(|_| io::Error::other("Сбой потока сжатия"))??;
             check_cancelled(cancelled)?;
-            zip.merge_archive(archive).map_err(zip_error)?;
+            match (&mut output, archive) {
+                (Destination::Zip(zip), Block::Zip(chunk)) => {
+                    zip.merge_archive(chunk).map_err(zip_error)?
+                }
+                (Destination::Seven(writer), Block::Seven(chunk)) => {
+                    writer
+                        .push_prepared_block(chunk)
+                        .map_err(io::Error::other)?;
+                }
+                _ => unreachable!("single format per archive"),
+            }
             current.bytes += bytes;
             current.files += count;
             progress(*current);

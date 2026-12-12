@@ -172,7 +172,7 @@ fn rar_read_only_and_validation() -> io::Result<()> {
     assert_eq!(fs::read(out.join("example.txt"))?, b"Hello native.");
     assert!(
         create(
-            &[file.clone()],
+            std::slice::from_ref(&file),
             &root.path().join("copy.rar"),
             || false,
             |_| {}
@@ -221,5 +221,43 @@ fn zip_batches_keep_order_and_data() -> io::Result<()> {
             vec![i as u8; 4096]
         );
     }
+    Ok(())
+}
+
+#[test]
+fn solid_blocks_keep_directories_empty_files_and_cancellation() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("tree");
+    fs::create_dir_all(root.join("part"))?;
+    fs::write(root.join("empty"), [])?;
+    for i in 0..520 {
+        fs::write(root.join(format!("part/{i:04}.txt")), vec![i as u8; 5000])?;
+    }
+    let archive = dir.path().join("test.7z");
+    let stats = create(std::slice::from_ref(&root), &archive, || false, |_| {})?;
+    assert_eq!(stats.files, 521);
+    let out = dir.path().join("extracted");
+    let unpacked = extract(&archive, &out, || false, |_| {})?;
+    assert_eq!(unpacked, stats);
+    for i in 0..520 {
+        assert_eq!(
+            fs::read(out.join(format!("tree/part/{i:04}.txt")))?,
+            vec![i as u8; 5000]
+        );
+    }
+    let stop = Cell::new(false);
+    let cancelled = dir.path().join("stop.7z");
+    assert!(
+        create(
+            &[root],
+            &cancelled,
+            || stop.get(),
+            |p| if p.bytes > 0 {
+                stop.set(true)
+            }
+        )
+        .is_err()
+    );
+    assert!(!cancelled.exists());
     Ok(())
 }

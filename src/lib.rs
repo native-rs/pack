@@ -2,7 +2,7 @@
 mod containers;
 mod tar_io;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, encoder_options::Lzma2Options};
-mod parallel_zip;
+mod parallel;
 use std::io::Seek;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,11 +406,16 @@ pub fn create(
         let mut seen = HashSet::new();
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         while !queue.is_empty() {
-            if let Output::Zip(zip) = &mut writer
-                && parallel_zip::batch(
+            let output = match &mut writer {
+                Output::Zip(zip) => Some(parallel::Destination::Zip(zip)),
+                Output::Seven(seven) => Some(parallel::Destination::Seven(seven)),
+                Output::Tar(_) => None,
+            };
+            if let Some(output) = output
+                && parallel::batch(
                     &mut queue,
                     &mut seen,
-                    zip,
+                    output,
                     &mut current,
                     &cancelled,
                     &mut progress,
