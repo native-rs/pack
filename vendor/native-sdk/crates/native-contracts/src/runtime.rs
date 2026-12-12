@@ -108,7 +108,7 @@ fn invalid() -> io::Error {
 
 #[derive(Clone)]
 pub struct Catalog {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 impl Catalog {
     pub fn current() -> io::Result<Self> {
@@ -126,11 +126,30 @@ impl Catalog {
             .join("components")
             .join(format!("{}.{ext}", c.id))
     }
+    pub(crate) fn link_enabled(&self, id: &str) -> bool {
+        matches!(
+            self.root
+                .join("native/components")
+                .join(format!("{id}.off"))
+                .try_exists(),
+            Ok(false)
+        )
+    }
     pub fn enabled(&self, id: &str) -> bool {
-        component(id).is_some_and(|c| matches!(self.marker(c, "off").try_exists(), Ok(false)))
+        if component(id).is_some() {
+            self.link_enabled(id)
+        } else {
+            self.extension(id).is_some_and(|a| a.enabled)
+        }
     }
     pub fn set_enabled(&self, id: &str, enabled: bool) -> io::Result<()> {
-        let path = self.marker(component(id).ok_or_else(invalid)?, "off");
+        if component(id).is_none() && self.extension(id).is_none() {
+            return Err(invalid());
+        }
+        let path = self
+            .root
+            .join("native/components")
+            .join(format!("{id}.off"));
         if enabled {
             match fs::remove_file(path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -149,7 +168,9 @@ impl Catalog {
     }
     /// Installers write one UTF-8 absolute executable path per component.
     pub fn find(&self, id: &str) -> Option<Installation> {
-        let c = component(id)?;
+        let Some(c) = component(id) else {
+            return self.extension(id);
+        };
         let registered = fs::File::open(self.marker(c, "path")).ok().and_then(|f| {
             let mut s=String::new();
             f.take(131073).read_to_string(&mut s).ok()?;
@@ -181,7 +202,7 @@ impl Catalog {
         })
     }
     pub fn list(&self) -> Vec<Installation> {
-        COMPONENTS.iter().filter_map(|c| self.find(c.id)).collect()
+        self.snapshot().apps
     }
     pub fn resolve(&self, id: &str, action: Option<&str>) -> io::Result<PathBuf> {
         let app = self.find(id).ok_or(io::ErrorKind::NotFound)?;
@@ -193,13 +214,26 @@ impl Catalog {
         }
         Ok(app.executable)
     }
+    pub fn can_signal(&self, from: &str, to: &str, action: &str) -> bool {
+        self.enabled(from) && self.resolve(to, Some(action)).is_ok()
+    }
     pub fn launch(&self, id: &str) -> io::Result<Child> {
         Command::new(self.resolve(id, None)?).spawn()
     }
     pub fn dispatch(&self, request: &Request) -> io::Result<Child> {
+        if !self.enabled(request.sender.as_str()) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let _ = crate::encode_payload(request).map_err(|_| invalid())?;
         let (id, action, args) = match &request.action {
             Action::Launch { app } => return self.launch(app.as_str()),
+            Action::OpenWith { app, intent, path } => {
+                let exe = self.resolve(app.as_str(), Some(intent.name()))?;
+                if !intent.accepts(Path::new(path)) {
+                    return Err(invalid());
+                }
+                return start_framed(&exe, request);
+            }
             Action::OpenArchive { archive } => {
                 let exe = self.resolve("native.pack", Some("pack.archive.open"))?;
                 if !Path::new(archive).is_file() {
@@ -236,21 +270,24 @@ impl Catalog {
 
 /// Watch the catalog without polling on a UI thread. A change includes removal and opt-out.
 pub struct Subscription {
-    previous: Vec<Installation>,
+    previous: crate::manifest::Snapshot,
 }
 impl Subscription {
     pub fn new(catalog: &Catalog) -> Self {
         Self {
-            previous: catalog.list(),
+            previous: catalog.snapshot(),
         }
     }
     pub fn poll(&mut self, catalog: &Catalog) -> Option<Vec<Installation>> {
-        let now = catalog.list();
+        let now = catalog.snapshot();
         if self.previous == now {
             return None;
         }
-        self.previous = now.clone();
-        Some(now)
+        self.previous = now;
+        Some(self.previous.apps.clone())
+    }
+    pub fn current(&self) -> &crate::manifest::Snapshot {
+        &self.previous
     }
 }
 pub fn request(sender: &str, action: Action) -> io::Result<Request> {
@@ -296,6 +333,9 @@ pub fn start_archive(exe: &Path, request: &Request) -> io::Result<Child> {
     if !matches!(request.action, Action::OpenArchive { .. }) {
         return Err(invalid());
     }
+    start_framed(exe, request)
+}
+fn start_framed(exe: &Path, request: &Request) -> io::Result<Child> {
     let frame = crate::encode_frame(request).map_err(|_| invalid())?;
     let mut child = Command::new(exe)
         .arg("--native-request")
