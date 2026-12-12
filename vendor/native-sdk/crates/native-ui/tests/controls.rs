@@ -26,7 +26,12 @@ fn light_and_dark_actions_meet_wcag_aa_contrast() {
             Button::Destructive,
         ] {
             for state in states {
-                let style = theme.button(role, state);
+                let focused = Interaction {
+                    keyboard_focus: true,
+                    ..state
+                };
+                let style = theme.button(role, focused);
+                assert!(style.focus.unwrap().contrast(style.fill) >= 3.0);
                 assert!(
                     style.fill.contrast(style.text) >= 4.5,
                     "{scheme:?} {role:?} {state:?} contrast too low: {:.2}",
@@ -127,4 +132,30 @@ fn toolbar_buttons_are_flat_and_icons_are_unique_private_use_glyphs() {
             .iter()
             .all(|point| ('\u{E000}'..='\u{F8FF}').contains(point))
     );
+}
+
+#[test]
+fn unavailable_controls_ignore_keyboard_and_pointer_states() {
+    for theme in [Theme::LIGHT, Theme::DARK] {
+        for busy in [false, true] {
+            let state = Interaction {
+                busy,
+                disabled: !busy,
+                pressed: true,
+                hovered: true,
+                keyboard_focus: true,
+                selected: true,
+            };
+            for style in [
+                theme.input(state),
+                theme.row(state),
+                theme.button(Button::Primary, state),
+            ] {
+                assert_eq!(style.focus, None);
+                assert_eq!(style.fill, theme.colors.disabled);
+                assert_eq!(style.text, theme.colors.disabled_text);
+            }
+            assert_eq!(theme.input(state).border, Some(theme.colors.edge));
+        }
+    }
 }

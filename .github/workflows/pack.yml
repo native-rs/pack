@@ -27,3 +27,15 @@ jobs:
           name: pack-windows-x64
           path: target/release/pack-desktop.exe
           if-no-files-found: error
+
+      - name: Open a ZIP on the Windows desktop
+        if: runner.os == 'Windows'
+        shell: powershell
+        timeout-minutes: 2
+        run: ./scripts/preview-window.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews"
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-window
+          path: previews/
+          if-no-files-found: error

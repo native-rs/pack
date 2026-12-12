@@ -1,3 +1,3 @@
 repository=https://github.com/native-rs/sdk
-revision=4702bfa336b798a40c4ebae971c03a33ed7589aa
+revision=37d58e1dcdc3937cc8bd77764d7561670eec11f7
 paths=crates/native-ui

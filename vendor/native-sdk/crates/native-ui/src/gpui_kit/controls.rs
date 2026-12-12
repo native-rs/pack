@@ -62,7 +62,7 @@ impl NativeTheme {
         is_placeholder: bool,
     ) -> Div {
         let style = self.tokens.input(state);
-        let text_color = if is_placeholder {
+        let text_color = if is_placeholder && !state.disabled && !state.busy {
             self.tokens.colors.muted
         } else {
             style.text
@@ -86,22 +86,23 @@ impl NativeTheme {
 
     /// Toggle switch.
     pub fn toggle_switch(&self, checked: bool, state: Interaction) -> Div {
-        let track_bg = if checked {
-            self.tokens.colors.action
+        let role = if checked {
+            Button::Primary
         } else {
-            self.tokens.colors.hover
+            Button::Quiet
         };
-        let thumb_bg = if checked {
-            self.tokens.colors.action_text
+        let style = self.tokens.button(role, state);
+        let thumb_bg = if checked || state.disabled || state.busy {
+            style.text
         } else {
             self.tokens.colors.muted
         };
         let mut track = div()
             .w(px(36.0))
             .h(px(20.0))
-            .p(px(2.0))
+            .p(px(if style.focus.is_some() { 1.0 } else { 2.0 }))
             .rounded(px(10.0))
-            .bg(gpui_rgb(track_bg))
+            .bg(gpui_rgb(style.fill))
             .flex()
             .items_center();
         if checked {
@@ -109,10 +110,8 @@ impl NativeTheme {
         } else {
             track = track.justify_start();
         }
-        if state.keyboard_focus {
-            track = track
-                .border_2()
-                .border_color(gpui_rgb(self.tokens.colors.focus));
+        if let Some(focus) = style.focus {
+            track = track.border_2().border_color(gpui_rgb(focus));
         } else if !checked {
             track = track
                 .border_1()

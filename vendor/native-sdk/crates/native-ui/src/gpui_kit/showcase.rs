@@ -2,7 +2,7 @@
 
 use super::{NativeTheme, gpui_rgb};
 use crate::{Button, ColorScheme, Icon, Interaction};
-use gpui::{Context, Div, FocusHandle, Window, div, prelude::*, px};
+use gpui::{Context, Div, FocusHandle, KeyDownEvent, Window, div, prelude::*, px};
 
 /// Showcase root view with light/dark switching and keyboard focus.
 pub struct ShowcaseView {
@@ -61,15 +61,19 @@ impl Render for ShowcaseView {
         theme
             .window_surface()
             .track_focus(&self.root_focus)
-            .on_key_down(|event, window, cx| {
-                if event.keystroke.key == "tab" {
-                    if event.keystroke.modifiers.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
+                    "tab" => window.focus_next(cx),
+                    "enter" | "space" if this.theme_focus.is_focused(window) => {
+                        this.toggle_scheme(cx)
                     }
+                    "enter" | "space" if this.compact_focus.is_focused(window) => {
+                        this.toggle_compact(cx)
+                    }
+                    _ => {}
                 }
-            })
+            }))
             .child(
                 theme
                     .titlebar("native.", Some("Набор компонентов".into()))

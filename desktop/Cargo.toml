@@ -6,6 +6,7 @@ rust-version = "1.100"
 publish = false
 
 [target.'cfg(windows)'.dependencies]
+async-channel = "2"
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 native-pack = { path = ".." }

@@ -66,7 +66,10 @@ impl NativeTheme {
     pub fn nav_item(&self, state: Interaction, label: impl Into<SharedString>) -> Div {
         let colors = self.tokens.colors;
         let metrics = self.tokens.metrics;
-        let fill = if state.selected {
+        let disabled = state.disabled || state.busy;
+        let fill = if disabled {
+            colors.disabled
+        } else if state.selected {
             colors.selected
         } else if state.pressed {
             colors.pressed
@@ -75,13 +78,17 @@ impl NativeTheme {
         } else {
             colors.panel
         };
-        let indicator = if state.selected { colors.action } else { fill };
+        let indicator = if state.selected && !disabled {
+            colors.action
+        } else {
+            fill
+        };
         let mut el = div()
             .h(px(f32::from(metrics.row_height)))
             .pr(px(f32::from(metrics.gap_sm)))
             .rounded(px(f32::from(metrics.control_radius)))
             .bg(gpui_rgb(fill))
-            .text_color(gpui_rgb(colors.ink))
+            .text_color(gpui_rgb(self.tokens.row(state).text))
             .flex()
             .items_center()
             .gap(px(f32::from(metrics.gap_sm)))
@@ -93,7 +100,7 @@ impl NativeTheme {
                     .bg(gpui_rgb(indicator)),
             )
             .child(label.into());
-        if state.keyboard_focus {
+        if state.keyboard_focus && !disabled {
             el = el.border_2().border_color(gpui_rgb(colors.focus));
         }
         el

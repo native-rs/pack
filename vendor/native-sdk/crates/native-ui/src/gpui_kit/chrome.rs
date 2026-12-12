@@ -100,7 +100,8 @@ impl NativeTheme {
             .justify_between()
             .text_size(px(f32::from(self.tokens.typography.caption_size)))
             .text_color(gpui_rgb(self.tokens.colors.muted))
-            .child(left.into())
-            .child(right.into())
+            .gap(px(f32::from(self.tokens.metrics.gap_sm)))
+            .child(div().min_w_0().flex_1().truncate().child(left.into()))
+            .child(div().flex_shrink_0().child(right.into()))
     }
 }

@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use native_pack::{Entry, create, extract, list};
+use native_pack::{Entry, Progress, create, extract, list};
 use native_ui::{
     Button, ColorScheme, Interaction,
     gpui_kit::{NativeTheme, gpui_rgb},
@@ -205,10 +205,11 @@ impl PackWindow {
             return;
         }
         window.focus(&self.cancel_focus, cx);
-        let token = self.start_job("Создаю ZIP…", cx);
+        let (token, progress) = self.start_job("Создаю ZIP…", cx);
         let output = path.clone();
         let task = cx.background_spawn(async move {
-            create(&sources, &output, || token.load(Ordering::Relaxed), |_| {})
+            let cancelled = || token.load(Ordering::Relaxed);
+            create(&sources, &output, cancelled, progress)
         });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
@@ -237,10 +238,11 @@ impl PackWindow {
         let Some(stem) = path.file_stem() else { return };
         let destination = path.with_file_name(stem);
         window.focus(&self.cancel_focus, cx);
-        let token = self.start_job("Извлекаю файлы…", cx);
+        let (token, progress) = self.start_job("Извлекаю файлы…", cx);
         let output = destination.clone();
         let task = cx.background_spawn(async move {
-            extract(&path, &output, || token.load(Ordering::Relaxed), |_| {})
+            let cancelled = || token.load(Ordering::Relaxed);
+            extract(&path, &output, cancelled, progress)
         });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
@@ -264,13 +266,42 @@ impl PackWindow {
         .detach();
     }
 
-    fn start_job(&mut self, status: &str, cx: &mut Context<Self>) -> Arc<AtomicBool> {
+    fn start_job(
+        &mut self,
+        status: &'static str,
+        cx: &mut Context<Self>,
+    ) -> (Arc<AtomicBool>, impl FnMut(Progress) + use<>) {
         self.busy = true;
         self.status = status.into();
         let token = Arc::new(AtomicBool::new(false));
         self.cancel = Some(token.clone());
+        let (send, receive) = async_channel::bounded::<Progress>(1);
+        let job = token.clone();
+        cx.spawn(async move |entity, cx| {
+            while let Ok(event) = receive.recv().await {
+                let _ = entity.update(cx, |this, cx| {
+                    let Some(current) = &this.cancel else { return };
+                    if Arc::ptr_eq(current, &job) && !job.load(Ordering::Relaxed) {
+                        this.status = format!(
+                            "{status} Файлов: {} · {}",
+                            event.files,
+                            format_size(event.bytes)
+                        );
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
         cx.notify();
-        token
+        let mut last = std::time::Instant::now();
+        let report = move |event| {
+            if last.elapsed().as_millis() >= 100 {
+                let _ = send.try_send(event);
+                last = std::time::Instant::now();
+            }
+        };
+        (token, report)
     }
 
     fn finish_job(&mut self) {
@@ -307,6 +338,14 @@ impl PackWindow {
                     )
             })
             .collect()
+    }
+}
+
+impl Drop for PackWindow {
+    fn drop(&mut self) {
+        if let Some(token) = &self.cancel {
+            token.store(true, Ordering::Relaxed);
+        }
     }
 }
 

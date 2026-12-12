@@ -256,13 +256,21 @@ impl Theme {
             fill,
             text,
             border,
-            focus: state.keyboard_focus.then_some(palette.focus),
+            // The ring is painted inside the control. Primary fills invert the surface.
+            focus: state.keyboard_focus.then_some(if role == Button::Primary {
+                palette.action_text
+            } else {
+                palette.focus
+            }),
         }
     }
 
     pub fn row(self, state: Interaction) -> ControlStyle {
         let palette = self.colors;
-        let fill = if state.pressed {
+        let disabled = state.disabled || state.busy;
+        let fill = if disabled {
+            palette.disabled
+        } else if state.pressed {
             palette.pressed
         } else if state.selected {
             palette.selected
@@ -273,35 +281,36 @@ impl Theme {
         };
         ControlStyle {
             fill,
-            text: if state.disabled {
+            text: if disabled {
                 palette.disabled_text
             } else {
                 palette.ink
             },
             border: None,
-            focus: state.keyboard_focus.then_some(palette.focus),
+            focus: (state.keyboard_focus && !disabled).then_some(palette.focus),
         }
     }
 
     pub fn input(self, state: Interaction) -> ControlStyle {
         let palette = self.colors;
+        let disabled = state.disabled || state.busy;
         ControlStyle {
-            fill: if state.disabled {
+            fill: if disabled {
                 palette.disabled
             } else {
                 palette.raised
             },
-            text: if state.disabled {
+            text: if disabled {
                 palette.disabled_text
             } else {
                 palette.ink
             },
-            border: Some(if state.keyboard_focus {
+            border: Some(if state.keyboard_focus && !disabled {
                 palette.focus
             } else {
                 palette.edge
             }),
-            focus: state.keyboard_focus.then_some(palette.focus),
+            focus: (state.keyboard_focus && !disabled).then_some(palette.focus),
         }
     }
 

@@ -1,0 +1,76 @@
+﻿param(
+    [Parameter(Mandatory)][string]$Executable,
+    [Parameter(Mandatory)][string]$Output,
+    [switch]$Folder
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NativePreview {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+}
+'@
+[void][NativePreview]::SetProcessDPIAware()
+$work = Join-Path $env:RUNNER_TEMP ("native-ui-" + [guid]::NewGuid())
+$source = Join-Path $work 'Проект'
+New-Item -ItemType Directory -Force $source, $Output | Out-Null
+New-Item -ItemType Directory (Join-Path $source 'Исходники') | Out-Null
+Set-Content (Join-Path $source 'Смета.csv') "Название,Количество"
+Set-Content (Join-Path $source 'Описание проекта.txt') "Демонстрационные данные"
+Set-Content (Join-Path $source 'Задачи на неделю.md') ('Текст ' * 600)
+$target = $source
+if (!$Folder) {
+    $target = Join-Path $work 'Проект.zip'
+    Compress-Archive -Path (Join-Path $source '*') -DestinationPath $target
+}
+$timer = [Diagnostics.Stopwatch]::StartNew()
+$process = Start-Process -FilePath $Executable -ArgumentList ('"' + $target + '"') -PassThru
+try {
+    do {
+        $process.Refresh()
+        if ($process.HasExited) { throw "Early exit: $($process.ExitCode)" }
+        $handle = $process.MainWindowHandle
+        if ($handle -ne [IntPtr]::Zero -and $process.Responding) { break }
+        if ($timer.Elapsed.TotalSeconds -gt 30) { throw 'No responsive window in 30 seconds' }
+        Start-Sleep -Milliseconds 50
+    } while ($true)
+    $startup = $timer.ElapsedMilliseconds
+    [void][NativePreview]::SetForegroundWindow($handle)
+    Start-Sleep -Seconds 3
+    $process.Refresh()
+    if ($process.HasExited -or !$process.Responding) { throw 'Window closed or stopped responding' }
+    $rect = New-Object NativePreview+Rect
+    if (![NativePreview]::GetWindowRect($handle, [ref]$rect)) { throw 'Cannot get window bounds' }
+    $width = $rect.Right - $rect.Left
+    $height = $rect.Bottom - $rect.Top
+    if ($width -lt 320 -or $height -lt 200) { throw 'Unexpected window dimensions' }
+    $bitmap = New-Object System.Drawing.Bitmap($width, $height)
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+        $bitmap.Save((Join-Path $Output 'window.png'), [Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+        $graphics.Dispose()
+        $bitmap.Dispose()
+    }
+    [pscustomobject]@{
+        ResponsiveWindowMs = $startup
+        WorkingSetBytesAfter3s = $process.WorkingSet64
+        Width = $width
+        Height = $height
+        BinarySha256 = (Get-FileHash -LiteralPath $Executable).Hash
+    } | ConvertTo-Json | Set-Content (Join-Path $Output 'sample.json')
+} finally {
+    if (!$process.HasExited) {
+        [void]$process.CloseMainWindow()
+        if (!$process.WaitForExit(5000)) { $process.Kill() }
+    }
+    $process.Dispose()
+    Remove-Item -LiteralPath $work -Recurse -Force
+}
