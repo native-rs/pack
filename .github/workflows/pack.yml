@@ -5,6 +5,7 @@ on:
   pull_request:
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -39,3 +40,9 @@ jobs:
           name: pack-window
           path: previews/
           if-no-files-found: error
+
+
+  installer:
+    needs: verify
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/candidate/'))
+    uses: ./.github/workflows/verify-setup.yml
