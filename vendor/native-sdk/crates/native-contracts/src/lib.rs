@@ -2,13 +2,14 @@
 
 pub mod core;
 pub mod flow;
+pub mod manifest;
 pub mod runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Read};
 
 pub const MAX_FRAME: usize = 256 * 1024;
-pub const PROTOCOL: Version = Version { major: 1, minor: 1 };
+pub const PROTOCOL: Version = Version { major: 1, minor: 2 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize)]
 #[serde(transparent)]
@@ -121,6 +122,14 @@ pub enum Action {
     ClipOpen {},
     #[serde(rename = "bridge.launch")]
     Launch { app: AppId },
+    #[serde(rename = "bridge.providers")]
+    Providers { intent: manifest::Intent },
+    #[serde(rename = "bridge.open_with")]
+    OpenWith {
+        app: AppId,
+        intent: manifest::Intent,
+        path: String,
+    },
     #[serde(rename = "bridge.catalog")]
     Catalog {},
     #[serde(rename = "app.activate")]
@@ -221,6 +230,8 @@ impl Request {
                 | "clip.history.open"
                 | "bridge.launch"
                 | "bridge.catalog"
+                | "bridge.providers"
+                | "bridge.open_with"
                 | "app.activate"
                 | "app.update_readiness"
                 | "srez.capture.open"
@@ -253,6 +264,7 @@ impl Request {
             return Err(Error::RequestId);
         }
         match &self.action {
+            Action::OpenWith { path, .. } if !file_path(path) => Err(Error::Arguments),
             Action::OpenFolder { folder } if !file_path(folder) => Err(Error::Arguments),
             Action::OpenArchive { archive }
                 if !file_path(archive)
