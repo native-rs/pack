@@ -1,5 +1,8 @@
 //! Archive operations shared by the Pack window and the command-line interface.
+mod containers;
 mod tar_io;
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter, encoder_options::Lzma2Options};
+mod parallel_zip;
 use std::io::Seek;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7,6 +10,8 @@ pub enum Format {
     Zip,
     Tar,
     TarGz,
+    Seven,
+    Rar,
 }
 impl Format {
     pub fn from_path(p: &Path) -> Option<Self> {
@@ -16,6 +21,8 @@ impl Format {
             (".tgz", Self::TarGz),
             (".tar", Self::Tar),
             (".zip", Self::Zip),
+            (".7z", Self::Seven),
+            (".rar", Self::Rar),
         ]
         .into_iter()
         .find(|(ext, _)| name.len() > ext.len() && name.ends_with(ext))
@@ -24,6 +31,8 @@ impl Format {
     pub fn label(self) -> &'static str {
         match self {
             Self::Zip => "ZIP",
+            Self::Seven => "7z",
+            Self::Rar => "RAR",
             Self::Tar => "TAR",
             Self::TarGz => "TAR.GZ",
         }
@@ -31,6 +40,8 @@ impl Format {
     pub fn suffix(self) -> &'static str {
         match self {
             Self::Zip => ".zip",
+            Self::Seven => ".7z",
+            Self::Rar => ".rar",
             Self::Tar => ".tar",
             Self::TarGz => ".tar.gz",
         }
@@ -66,6 +77,14 @@ pub fn list(archive: &Path) -> io::Result<Vec<Entry>> {
 
 pub fn list_with_cancel(archive: &Path, cancelled: impl Fn() -> bool) -> io::Result<Vec<Entry>> {
     check_cancelled(&cancelled)?;
+    if let Some(fmt @ (Format::Seven | Format::Rar)) = Format::from_path(archive) {
+        let mut entries = Vec::new();
+        containers::visit(&mut File::open(archive)?, fmt, &cancelled, |e| {
+            entries.push(e);
+            Ok(())
+        })?;
+        return Ok(entries);
+    }
     if let Some(fmt @ (Format::Tar | Format::TarGz)) = Format::from_path(archive) {
         let mut entries = Vec::new();
         tar_io::walk(
@@ -195,6 +214,8 @@ fn unpack(
                     is_dir: item.is_dir(),
                 })?;
             }
+        } else if matches!(fmt, Format::Rar | Format::Seven) {
+            containers::visit(&mut input, fmt, &cancelled, plan)?;
         } else {
             tar_io::walk(&mut input, fmt == Format::TarGz, &cancelled, |entry, _| {
                 plan(entry)
@@ -262,6 +283,9 @@ fn unpack(
             let mut item = zip.by_index(i).map_err(zip_error)?;
             write_entry(&mut item, None)?;
         }
+    } else if matches!(fmt, Format::Rar | Format::Seven) {
+        input.rewind()?;
+        containers::decode(&mut input, fmt, &cancelled, &mut write_entry)?;
     } else {
         input.rewind()?;
         tar_io::walk(&mut input, fmt == Format::TarGz, &cancelled, |e, reader| {
@@ -361,9 +385,17 @@ pub fn create(
         enum Output<'a> {
             Zip(Box<ZipWriter<&'a mut File>>),
             Tar(tar_io::Writer<'a>),
+            Seven(Box<ArchiveWriter<&'a mut File>>),
         }
         let mut writer = match Format::from_path(destination).unwrap_or(Format::Zip) {
             Format::Zip => Output::Zip(Box::new(ZipWriter::new(temporary.as_file_mut()))),
+            Format::Rar => return Err(invalid("RAR доступен только для чтения")),
+            Format::Seven => {
+                let mut seven =
+                    ArchiveWriter::new(temporary.as_file_mut()).map_err(io::Error::other)?;
+                seven.set_content_methods(vec![Lzma2Options::from_level(1).into()]);
+                Output::Seven(Box::new(seven))
+            }
             fmt => Output::Tar(tar_io::Writer::new(
                 temporary.as_file_mut(),
                 fmt == Format::TarGz,
@@ -372,7 +404,22 @@ pub fn create(
 
         let mut buffer = vec![0; 128 * 1024];
         let mut seen = HashSet::new();
-        while let Some((source, entry_name)) = queue.pop() {
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        while !queue.is_empty() {
+            if let Output::Zip(zip) = &mut writer
+                && parallel_zip::batch(
+                    &mut queue,
+                    &mut seen,
+                    zip,
+                    &mut current,
+                    &cancelled,
+                    &mut progress,
+                    workers,
+                )?
+            {
+                continue;
+            }
+            let (source, entry_name) = queue.pop().unwrap();
             check_cancelled(&cancelled)?;
             if !seen.insert(entry_name.to_lowercase()) {
                 return Err(invalid("У выбранных файлов или папок совпадают имена"));
@@ -392,6 +439,14 @@ pub fn create(
                     Output::Zip(zip) => {
                         zip.add_directory(format!("{entry_name}/"), SimpleFileOptions::default())
                             .map_err(zip_error)?;
+                    }
+                    Output::Seven(seven) => {
+                        seven
+                            .push_archive_entry(
+                                ArchiveEntry::new_directory(&entry_name),
+                                None::<io::Empty>,
+                            )
+                            .map_err(io::Error::other)?;
                     }
                     Output::Tar(tar) => tar.add(&entry_name, &metadata, io::empty())?,
                 }
@@ -422,6 +477,19 @@ pub fn create(
                         zip.start_file(entry_name, options).map_err(zip_error)?;
                         transfer(&mut input, zip, &mut buffer, &cancelled, &mut report)?;
                     }
+                    Output::Seven(seven) => {
+                        let reader = tar_io::Meter {
+                            input: File::open(source)?.take(metadata.len()),
+                            cancelled: &cancelled,
+                            progress: &mut report,
+                        };
+                        let result = seven
+                            .push_archive_entry(ArchiveEntry::new_file(&entry_name), Some(reader));
+                        check_cancelled(&cancelled)?;
+                        if result.map_err(io::Error::other)?.size() != metadata.len() {
+                            return Err(invalid("Исходный файл изменился"));
+                        }
+                    }
                     Output::Tar(tar) => {
                         let reader = tar_io::Meter {
                             input: File::open(source)?.take(metadata.len()),
@@ -443,6 +511,9 @@ pub fn create(
         match writer {
             Output::Zip(zip) => {
                 zip.finish().map_err(zip_error)?;
+            }
+            Output::Seven(seven) => {
+                seven.finish()?;
             }
             Output::Tar(tar) => tar.finish()?,
         }

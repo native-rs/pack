@@ -14,7 +14,7 @@ fn formats_preserve_unicode_empty_folders_and_large_files() -> io::Result<()> {
     let bytes = (0..524321).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     fs::write(root.join("тест.bin"), &bytes)?;
     fs::write(root.join("empty"), [])?;
-    for ext in ["zip", "tar", "tar.gz", "TGZ"] {
+    for ext in ["zip", "7z", "tar", "tar.gz", "TGZ"] {
         let file = dir.path().join(format!("backup.{ext}"));
         let mut last = Progress::default();
         let stats = create(
@@ -51,7 +51,7 @@ fn cancel_does_not_publish_partial_archive() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let src = tmp.path().join("file");
     fs::write(&src, vec![42; 800000])?;
-    for ext in ["zip", "tar", "tgz"] {
+    for ext in ["zip", "7z", "tar", "tgz"] {
         let path = tmp.path().join(format!("file.{ext}"));
         let stop = Cell::new(false);
         let res = create(
@@ -124,7 +124,14 @@ fn file_extensions_are_not_guessed() {
         Format::from_path(Path::new("x.TAR.GZ")),
         Some(Format::TarGz)
     );
-    for name in ["archive.gz", "a.7z", "test.zip.exe", ".tar", ".tar.gz"] {
+    for name in [
+        "archive.gz",
+        ".7z",
+        ".rar",
+        "test.zip.exe",
+        ".tar",
+        ".tar.gz",
+    ] {
         assert!(Format::from_path(Path::new(name)).is_none());
     }
 }
@@ -144,5 +151,75 @@ fn truncated_tar_body_is_rejected_before_extraction() -> io::Result<()> {
     let dest = dir.path().join("target");
     assert!(extract(&path, &dest, || false, |_| {}).is_err());
     assert!(!dest.exists());
+    Ok(())
+}
+
+// Single stored RAR4 member, including header and data CRC.
+#[test]
+fn rar_read_only_and_validation() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("input.RAR");
+    let out = root.path().join("out");
+    let mut bytes = vec![
+        82, 97, 114, 33, 26, 7, 0, 207, 144, 115, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 88, 2, 116, 0,
+        128, 43, 0, 13, 0, 0, 0, 13, 0, 0, 0, 2, 112, 64, 207, 117, 0, 0, 0, 0, 20, 48, 11, 0, 32,
+        0, 0, 0, 101, 120, 97, 109, 112, 108, 101, 46, 116, 120, 116, 72, 101, 108, 108, 111, 32,
+        110, 97, 116, 105, 118, 101, 46, 4, 176, 123, 0, 0, 7, 0,
+    ];
+    fs::write(&file, &bytes)?;
+    assert_eq!(list(&file)?[0].name, "example.txt");
+    extract(&file, &out, || false, |_| {})?;
+    assert_eq!(fs::read(out.join("example.txt"))?, b"Hello native.");
+    assert!(
+        create(
+            &[file.clone()],
+            &root.path().join("copy.rar"),
+            || false,
+            |_| {}
+        )
+        .is_err()
+    );
+    let pos = bytes.len() - 10;
+    bytes[pos] ^= 1;
+    fs::write(&file, &bytes)?;
+    let bad = root.path().join("bad");
+    assert!(extract(&file, &bad, || false, |_| {}).is_err());
+    assert!(!bad.join("example.txt").exists());
+    fs::write(
+        &file,
+        [
+            82, 97, 114, 33, 26, 7, 0, 207, 144, 115, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 240, 136, 116,
+            0, 128, 46, 0, 13, 0, 0, 0, 13, 0, 0, 0, 2, 112, 64, 207, 117, 0, 0, 0, 0, 20, 48, 14,
+            0, 32, 0, 0, 0, 46, 46, 47, 101, 120, 97, 109, 112, 108, 101, 46, 116, 120, 116, 72,
+            101, 108, 108, 111, 32, 110, 97, 116, 105, 118, 101, 46, 4, 176, 123, 0, 0, 7, 0,
+        ],
+    )?;
+    let escape = root.path().join("escape");
+    assert!(extract(&file, &escape, || false, |_| {}).is_err());
+    assert!(!escape.exists());
+    Ok(())
+}
+
+#[test]
+fn zip_batches_keep_order_and_data() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("files");
+    fs::create_dir(&root)?;
+    for i in 0..270 {
+        fs::write(root.join(format!("{i:04}.txt")), vec![i as u8; 4096])?;
+    }
+    let zip = dir.path().join("out.zip");
+    let stats = create(&[root], &zip, || false, |_| {})?;
+    assert_eq!(stats.files, 270);
+    let names = list(&zip)?;
+    assert!(names.windows(2).all(|pair| pair[0].name < pair[1].name));
+    let out = dir.path().join("check");
+    extract(&zip, &out, || false, |_| {})?;
+    for i in 0..270 {
+        assert_eq!(
+            fs::read(out.join(format!("files/{i:04}.txt")))?,
+            vec![i as u8; 4096]
+        );
+    }
     Ok(())
 }

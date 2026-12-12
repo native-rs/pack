@@ -373,7 +373,7 @@ fn is_id(value: &str) -> bool {
 /// Supported names for Pack handoff. A gzip stream alone is not a TAR archive.
 pub fn archive_name(path: &str) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    [".zip", ".tar", ".tar.gz", ".tgz"].iter().any(|suffix| {
+    [".zip", ".tar", ".tar.gz", ".tgz", ".7z", ".rar"].iter().any(|suffix| {
         name.len() > suffix.len()
             && name.get(name.len() - suffix.len()..).is_some_and(|s| s.eq_ignore_ascii_case(suffix))
     })

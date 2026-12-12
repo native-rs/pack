@@ -90,7 +90,7 @@ struct PackWindow {
     open_focus: FocusHandle,
     create_focus: FocusHandle,
     folder_focus: FocusHandle,
-    formats: [FocusHandle; 3],
+    formats: [FocusHandle; 4],
     format: Format,
     extract_focus: FocusHandle,
     cancel_focus: FocusHandle,
@@ -131,7 +131,7 @@ impl PackWindow {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Открыть ZIP, TAR или TAR.GZ".into()),
+            prompt: Some("Открыть ZIP, 7z, RAR, TAR или TAR.GZ".into()),
         });
         cx.spawn_in(window, async move |entity, cx| match dialog.await {
             Ok(Ok(Some(paths))) => {
@@ -436,6 +436,7 @@ impl Render for PackWindow {
         );
         for (i, (fmt, id)) in [
             (Format::Zip, "zip"),
+            (Format::Seven, "seven"),
             (Format::Tar, "tar"),
             (Format::TarGz, "gzip"),
         ]
@@ -567,7 +568,7 @@ impl Render for PackWindow {
                         } else if self.archive.is_some() {
                             "В архиве нет файлов"
                         } else {
-                            "Открой ZIP, TAR или TAR.GZ либо выбери файлы для нового архива"
+                            "Открой ZIP, 7z, RAR, TAR или TAR.GZ либо выбери файлы для нового архива"
                         }),
                 )
             })
