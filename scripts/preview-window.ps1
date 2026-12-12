@@ -13,6 +13,7 @@ public static class NativePreview {
     public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out Rect r, int size);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
 }
 '@
@@ -46,7 +47,10 @@ try {
     $process.Refresh()
     if ($process.HasExited -or !$process.Responding) { throw 'Window closed or stopped responding' }
     $rect = New-Object NativePreview+Rect
-    if (![NativePreview]::GetWindowRect($handle, [ref]$rect)) { throw 'Cannot get window bounds' }
+    # DWM excludes the invisible resize margins where the desktop shows through.
+    if ([NativePreview]::DwmGetWindowAttribute($handle, 9, [ref]$rect, 16) -ne 0) {
+        if (![NativePreview]::GetWindowRect($handle, [ref]$rect)) { throw 'Cannot get window bounds' }
+    }
     $width = $rect.Right - $rect.Left
     $height = $rect.Bottom - $rect.Top
     if ($width -lt 320 -or $height -lt 200) { throw 'Unexpected window dimensions' }

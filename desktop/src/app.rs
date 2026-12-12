@@ -323,12 +323,14 @@ impl PackWindow {
                 let row = &self.entries[index];
                 theme
                     .list_row(Interaction::default())
+                    .w_full()
                     .gap(px(f32::from(theme.tokens.metrics.gap_sm)))
                     .px(px(f32::from(theme.tokens.metrics.gap_md)))
                     .child(div().min_w_0().flex_1().truncate().child(row.name.clone()))
                     .child(
                         div()
                             .flex_shrink_0()
+                            .text_right()
                             .text_color(gpui_rgb(theme.tokens.colors.muted))
                             .child(if row.is_dir {
                                 "Папка".into()
@@ -422,11 +424,22 @@ impl Render for PackWindow {
             .flex_col()
             .bg(gpui_rgb(theme.tokens.colors.paper))
             .when_some(archive_name, |content, name| {
+                let metrics = theme.tokens.metrics;
                 content.child(
-                    theme
-                        .section_header(name)
-                        .truncate()
-                        .px(px(f32::from(theme.tokens.metrics.gap_md))),
+                    div()
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .flex_shrink_0()
+                        .h(px(f32::from(metrics.compact_height)))
+                        .px(px(f32::from(metrics.gap_md)))
+                        .gap(px(f32::from(metrics.gap_sm)))
+                        .border_b_1()
+                        .border_color(gpui_rgb(theme.tokens.colors.rule))
+                        .text_size(px(f32::from(theme.tokens.typography.secondary_size)))
+                        .text_color(gpui_rgb(theme.tokens.colors.muted))
+                        .child(div().min_w_0().flex_1().truncate().child(name))
+                        .child(div().flex_shrink_0().child("Размер")),
                 )
             })
             .when(self.entries.is_empty(), |content| {
@@ -453,6 +466,7 @@ impl Render for PackWindow {
                         self.entries.len(),
                         cx.processor(move |this, range, _, _| this.rows(range, theme)),
                     )
+                    .w_full()
                     .flex_1(),
                 )
             });

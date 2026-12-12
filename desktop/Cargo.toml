@@ -11,3 +11,6 @@ gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 native-pack = { path = ".." }
 native-ui = { path = "../vendor/native-sdk/crates/native-ui", features = ["gpui"] }
+
+[build-dependencies]
+embed-resource = "3"

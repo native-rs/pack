@@ -3280,6 +3280,7 @@ name = "pack-desktop"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "native-pack",
