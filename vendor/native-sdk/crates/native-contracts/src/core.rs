@@ -71,7 +71,7 @@ impl Settings {
         let mut keys = BTreeSet::new();
         if self.schema != 1
             || self.shortcuts.iter().any(|(id, key)| {
-                component(id).is_none()
+                crate::AppId::parse(id).is_err()
                     || id == "native.hub"
                     || !(key.is_ascii_uppercase() || key.is_ascii_digit())
                     || !keys.insert(*key)
@@ -86,6 +86,20 @@ impl Settings {
         if id == "native.hub" || component(id).is_none() {
             return Err(invalid());
         }
+        self.assign(id, key)
+    }
+    pub fn bind_installed(&mut self, c: &Catalog, id: &str, key: Option<char>) -> io::Result<()> {
+        if component(id).is_some() {
+            return self.bind(id, key);
+        }
+        if crate::AppId::parse(id).is_err()
+            || (key.is_some() && !c.find(id).is_some_and(|a| a.enabled))
+        {
+            return Err(invalid());
+        }
+        self.assign(id, key)
+    }
+    fn assign(&mut self, id: &str, key: Option<char>) -> io::Result<()> {
         let mut next = self.clone();
         if let Some(key) = key {
             next.shortcuts.insert(id.to_owned(), key);
@@ -107,7 +121,17 @@ impl Catalog {
     }
     /// Only absence means first run. A broken or newer profile must not be overwritten.
     pub fn read_core(&self) -> io::Result<Settings> {
-        let file = match File::open(self.core_path()) {
+        let mut core = Self::read_settings(self.core_path())?;
+        let keys = Self::read_settings(self.core_path().with_file_name("app-keys.v1.json"))?;
+        if keys.shortcuts.keys().any(|id| component(id).is_some()) {
+            return Err(invalid());
+        }
+        core.shortcuts.extend(keys.shortcuts);
+        core.validate()?;
+        Ok(core)
+    }
+    fn read_settings(path: PathBuf) -> io::Result<Settings> {
+        let file = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
             Err(e) => return Err(e),
@@ -127,7 +151,30 @@ impl Catalog {
         if self.read_core()? != *before {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let path = self.core_path();
+        // Preserve the v1 file for older clients. A single edit may touch one file only.
+        fn split(s: &Settings) -> (Settings, Settings) {
+            let mut primary = s.clone();
+            let mut extra = Settings::default();
+            primary.shortcuts.retain(|id, key| {
+                if component(id).is_some() {
+                    true
+                } else {
+                    extra.shortcuts.insert(id.clone(), *key);
+                    false
+                }
+            });
+            (primary, extra)
+        }
+        let (old, old_extra) = split(before);
+        let (primary, extra) = split(next);
+        let (path, next) = if old_extra != extra {
+            if old != primary {
+                return Err(invalid());
+            }
+            (self.core_path().with_file_name("app-keys.v1.json"), &extra)
+        } else {
+            (self.core_path(), &primary)
+        };
         let parent = path.parent().ok_or_else(invalid)?;
         fs::create_dir_all(parent)?;
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -157,7 +204,9 @@ impl Catalog {
         if !self.enabled(id) {
             return Preferences::default();
         }
-        self.read_core().map(|s| s.shared).unwrap_or_default()
+        Self::read_settings(self.core_path())
+            .map(|s| s.shared)
+            .unwrap_or_default()
     }
 }
 pub fn preferences(id: &str) -> Preferences {
