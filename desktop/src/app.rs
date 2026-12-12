@@ -78,6 +78,7 @@ pub fn run() {
 }
 
 struct PackWindow {
+    core_theme: native_contracts::core::Theme,
     archive: Option<PathBuf>,
     entries: Vec<Entry>,
     status: String,
@@ -95,6 +96,7 @@ struct PackWindow {
 impl PackWindow {
     fn new(initial: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
+            core_theme: native_contracts::core::preferences("native.pack").theme,
             archive: None,
             entries: Vec::new(),
             status: "Готово".into(),
@@ -398,9 +400,13 @@ impl Drop for PackWindow {
 
 impl Render for PackWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scheme = match window.appearance() {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => ColorScheme::Dark,
-            WindowAppearance::Light | WindowAppearance::VibrantLight => ColorScheme::Light,
+        let scheme = match self.core_theme {
+            native_contracts::core::Theme::Light => ColorScheme::Light,
+            native_contracts::core::Theme::Dark => ColorScheme::Dark,
+            native_contracts::core::Theme::System => match window.appearance() {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => ColorScheme::Dark,
+                WindowAppearance::Light | WindowAppearance::VibrantLight => ColorScheme::Light,
+            },
         };
         let theme = NativeTheme::new(scheme);
         let can_extract = self.archive.is_some() && !self.busy;

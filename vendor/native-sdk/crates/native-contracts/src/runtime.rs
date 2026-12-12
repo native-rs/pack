@@ -108,7 +108,7 @@ fn invalid() -> io::Error {
 
 #[derive(Clone)]
 pub struct Catalog {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 impl Catalog {
     pub fn current() -> io::Result<Self> {
