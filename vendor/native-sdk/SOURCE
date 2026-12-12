@@ -1,3 +1,4 @@
 repository=https://github.com/native-rs/sdk
-revision=37d58e1dcdc3937cc8bd77764d7561670eec11f7
-paths=crates/native-ui
+revision=a40bec70969be7c69ba4c798f6f7370ee247c2fd
+paths=crates/native-ui,crates/native-fs,crates/native-contracts
+native_contracts_revision=cc3c3885481b104ccaa301f5e8d2bdaca7457e2c

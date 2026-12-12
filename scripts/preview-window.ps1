@@ -1,7 +1,9 @@
 ﻿param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$Output,
-    [switch]$Folder
+    [switch]$Folder,
+    [switch]$NativeRequest,
+    [string]$BridgeClient
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -30,6 +32,13 @@ Set-Content (Join-Path $source 'Задачи на неделю.md') ('Текст
 $target = $source
 if (!$Folder) {
     $target = Join-Path $work 'Проект.zip'
+    if ($NativeRequest -or $BridgeClient) {
+        $long = ('Бюджет на следующий квартал ' * 4) + '2027.xlsx'
+        Set-Content -LiteralPath (Join-Path $source $long) 'test'
+        for ($i = 0; $i -lt 100; $i++) {
+            Set-Content -LiteralPath (Join-Path $source ("Файл {0:D3}.txt" -f $i)) $i
+        }
+    }
     Compress-Archive -Path (Join-Path $source '*') -DestinationPath $target
 }
 function Send-PackKey([byte]$Key) {
@@ -41,7 +50,48 @@ function Send-PackKey([byte]$Key) {
     Start-Sleep -Milliseconds 350
 }
 $timer = [Diagnostics.Stopwatch]::StartNew()
-$process = Start-Process -FilePath $Executable -ArgumentList ('"' + $target + '"') -PassThru
+if ($BridgeClient) {
+    Write-Host "Sending ZIP through native-contracts"
+    $client = New-Object Diagnostics.Process
+    $client.StartInfo.FileName = $BridgeClient
+    $client.StartInfo.Arguments = ('"{0}" "{1}"' -f $Executable, $target)
+    $client.StartInfo.UseShellExecute = $false
+    $client.StartInfo.RedirectStandardOutput = $true
+    if (!$client.Start()) { throw 'Bridge client did not start' }
+    try {
+        $line = $client.StandardOutput.ReadLineAsync()
+        if (!$client.WaitForExit(12000)) { $client.Kill(); throw 'Bridge client timeout' }
+        if ($client.ExitCode -ne 0 -or !$line.Wait(1500)) { throw "Bridge client exit: $($client.ExitCode)" }
+        $appId = [int]$line.Result
+        Write-Host "Confirmed ZIP request in Pack PID $appId"
+        $process = Get-Process -Id $appId
+    } finally { $client.Dispose() }
+} elseif ($NativeRequest) {
+    $payload = @{
+        protocol = @{ major = 1; minor = 0 }
+        action_version = 1
+        sender = 'native.test'
+        request_id = [guid]::NewGuid().ToString()
+        action = 'pack.archive.open'
+        arguments = @{ archive = $target }
+    } | ConvertTo-Json -Compress -Depth 4
+    $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo.FileName = $Executable
+    $process.StartInfo.Arguments = '--native-request'
+    $process.StartInfo.UseShellExecute = $false
+    $process.StartInfo.RedirectStandardInput = $true
+    $process.StartInfo.RedirectStandardOutput = $true
+    $process.StartInfo.StandardInputEncoding = New-Object System.Text.UTF8Encoding($false)
+    if (!$process.Start()) { throw 'Pack did not start' }
+    $stream = $process.StandardInput.BaseStream
+    $stream.Write([BitConverter]::GetBytes([int]$bytes.Length), 0, 4)
+    $stream.Write($bytes, 0, $bytes.Length)
+    $stream.Close()
+    if (($process.StandardOutput.ReadLine() | ConvertFrom-Json).status -ne 'accepted') { throw 'Pack rejected the request' }
+} else {
+    $process = Start-Process -FilePath $Executable -ArgumentList ('"' + $target + '"') -PassThru
+}
 try {
     do {
         $process.Refresh()
@@ -81,11 +131,20 @@ try {
         BinarySha256 = (Get-FileHash -LiteralPath $Executable).Hash
     } | ConvertTo-Json | Set-Content (Join-Path $Output 'sample.json')
     if (!$Folder) {
-        # The first command is focused on startup. Move to Create, then Extract.
+        $destination = Join-Path $work 'Проект'
+        if (Test-Path -LiteralPath $destination) { throw 'Opening must not extract files' }
+        if ($NativeRequest -or $BridgeClient) {
+            New-Item -ItemType Directory -Path $destination | Out-Null
+            $existing = Join-Path $destination 'Смета.csv'
+            Set-Content -LiteralPath $existing 'Keep this file'
+            $before = (Get-FileHash -LiteralPath $existing).Hash
+            $destination = Join-Path $work 'Проект (2)'
+        }
+        # The first command is focused on startup. Move through Files and Folders to Extract.
+        Send-PackKey 9
         Send-PackKey 9
         Send-PackKey 9
         Send-PackKey 13
-        $destination = Join-Path $work 'Проект'
         $files = @(Get-ChildItem -LiteralPath $source -File)
         for ($i = 0; $i -lt 100; $i++) {
             if (@(Get-ChildItem $destination -File -ErrorAction SilentlyContinue).Count -eq $files.Count) { break }
@@ -97,7 +156,10 @@ try {
                 throw 'Extracted file mismatch'
             }
         }
-        Write-Host "Extracted and verified $($files.Count) files via Tab, Tab, Enter."
+        if (($NativeRequest -or $BridgeClient) -and (Get-FileHash -LiteralPath $existing).Hash -ne $before) {
+            throw 'The original destination changed'
+        }
+        Write-Host "Extracted and verified $($files.Count) files via Tab, Tab, Tab, Enter."
     }
 } finally {
     if (!$process.HasExited) {
