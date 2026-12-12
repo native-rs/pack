@@ -48,6 +48,8 @@ pub fn extract(
     let mut zip = open(archive)?;
     let mut paths = Vec::with_capacity(zip.len());
     let mut seen = HashSet::new();
+    let mut files = HashSet::new();
+    let mut directories = HashSet::new();
     for index in 0..zip.len() {
         check_cancelled(&cancelled)?;
         let item = zip.by_index_raw(index).map_err(zip_error)?;
@@ -60,6 +62,20 @@ pub fn extract(
             return Err(invalid("Символьные ссылки в архиве не поддерживаются"));
         }
         let key = relative.to_string_lossy().to_lowercase();
+        // Check both entry orders before creating any output on disk.
+        for ancestor in relative.ancestors().skip(1) {
+            let parent = ancestor.to_string_lossy().to_lowercase();
+            if files.contains(&parent) {
+                return Err(invalid("Файл в архиве используется как папка"));
+            }
+            directories.insert(parent);
+        }
+        if !item.is_dir() {
+            if directories.contains(&key) {
+                return Err(invalid("Папка в архиве используется как файл"));
+            }
+            files.insert(key.clone());
+        }
         if !seen.insert(key) {
             return Err(invalid("В архиве есть совпадающие имена"));
         }

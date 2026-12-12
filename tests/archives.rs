@@ -82,3 +82,48 @@ fn archive_members_must_stay_inside_the_destination() -> std::io::Result<()> {
     assert!(!destination.exists());
     Ok(())
 }
+
+#[test]
+fn rejects_file_folder_conflicts_before_writing() -> std::io::Result<()> {
+    use std::{fs::File, io::Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    for names in [["Docs", "docs/note"], ["docs/note", "Docs"]] {
+        let temp = tempfile::tempdir()?;
+        let archive = temp.path().join("conflict.zip");
+        let mut writer = ZipWriter::new(File::create(&archive)?);
+        for name in names {
+            writer.start_file(name, SimpleFileOptions::default()).unwrap();
+            writer.write_all(b"test")?;
+        }
+        writer.finish().unwrap();
+        let destination = temp.path().join("output");
+        let error = extract(&archive, &destination, || false, |_| {}).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(!destination.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_keeps_only_completed_files() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let first = temp.path().join("first.txt");
+    let second = temp.path().join("second.txt");
+    fs::write(&first, b"finished")?;
+    fs::write(&second, vec![1; 300_000])?;
+    let archive = temp.path().join("files.zip");
+    create(&[first, second], &archive, || false, |_| {})?;
+    let output = temp.path().join("result");
+    let stop = Cell::new(false);
+    let error = extract(
+        &archive,
+        &output,
+        || stop.get(),
+        |event| stop.set(event.files == 1 && event.bytes > 8),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Interrupted);
+    assert_eq!(fs::read(output.join("first.txt"))?, b"finished");
+    assert_eq!(fs::read_dir(output)?.count(), 1);
+    Ok(())
+}

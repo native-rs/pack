@@ -169,6 +169,9 @@ impl PackWindow {
             return;
         }
         self.busy = true;
+        self.archive = None;
+        self.entries.clear();
+        window.focus(&self.open_focus, cx);
         self.status = "Читаю содержимое…".into();
         cx.notify();
         let input = path.clone();
@@ -201,6 +204,7 @@ impl PackWindow {
         if self.busy {
             return;
         }
+        window.focus(&self.cancel_focus, cx);
         let token = self.start_job("Создаю ZIP…", cx);
         let output = path.clone();
         let task = cx.background_spawn(async move {
@@ -209,6 +213,7 @@ impl PackWindow {
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
             let _ = entity.update_in(cx, |this, window, cx| {
+                window.focus(&this.create_focus, cx);
                 this.finish_job();
                 match result {
                     Ok(_) => this.load(path, window, cx),
@@ -231,6 +236,7 @@ impl PackWindow {
         };
         let Some(stem) = path.file_stem() else { return };
         let destination = path.with_file_name(stem);
+        window.focus(&self.cancel_focus, cx);
         let token = self.start_job("Извлекаю файлы…", cx);
         let output = destination.clone();
         let task = cx.background_spawn(async move {
@@ -238,7 +244,8 @@ impl PackWindow {
         });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
-            let _ = entity.update_in(cx, |this, _, cx| {
+            let _ = entity.update_in(cx, |this, window, cx| {
+                window.focus(&this.extract_focus, cx);
                 this.finish_job();
                 this.status = match result {
                     Ok(progress) => format!(
@@ -246,6 +253,9 @@ impl PackWindow {
                         progress.files,
                         destination.display()
                     ),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        "Папка уже существует. Переименуй ZIP или перемести его.".into()
+                    }
                     Err(error) => operation_error("Не удалось извлечь файлы", error),
                 };
                 cx.notify();
@@ -292,7 +302,7 @@ impl PackWindow {
                             .child(if row.is_dir {
                                 "Папка".into()
                             } else {
-                                format!("{} байт", row.size)
+                                format_size(row.size)
                             }),
                     )
             })
@@ -353,7 +363,7 @@ impl Render for PackWindow {
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
                 )
             })
-            .when(self.archive.is_some(), |bar| {
+            .when(can_extract, |bar| {
                 bar.child(
                     command_button(
                         theme,
@@ -376,6 +386,7 @@ impl Render for PackWindow {
                 content.child(
                     theme
                         .section_header(name)
+                        .truncate()
                         .px(px(f32::from(theme.tokens.metrics.gap_md))),
                 )
             })
@@ -387,7 +398,9 @@ impl Render for PackWindow {
                         .items_center()
                         .justify_center()
                         .text_color(gpui_rgb(theme.tokens.colors.muted))
-                        .child(if self.archive.is_some() {
+                        .child(if self.busy {
+                            "Подготовка…"
+                        } else if self.archive.is_some() {
                             "В архиве нет файлов"
                         } else {
                             "Открой ZIP, чтобы увидеть его содержимое"
@@ -480,5 +493,22 @@ fn operation_error(label: &str, error: io::Error) -> String {
         "Операция отменена".into()
     } else {
         format!("{label}. {error}")
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "Б";
+    for next in ["КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ", "ЭиБ"] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    if unit == "Б" {
+        format!("{bytes} Б")
+    } else {
+        format!("{value:.1} {unit}").replace('.', ",")
     }
 }
