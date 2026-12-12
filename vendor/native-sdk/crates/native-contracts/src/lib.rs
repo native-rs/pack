@@ -1,11 +1,12 @@
 //! Versioned local service contracts.
 
+pub mod runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Read};
 
 pub const MAX_FRAME: usize = 256 * 1024;
-pub const PROTOCOL: Version = Version { major: 1, minor: 0 };
+pub const PROTOCOL: Version = Version { major: 1, minor: 1 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize)]
 #[serde(transparent)]
@@ -102,6 +103,24 @@ pub enum ConflictPolicy {
 pub enum Action {
     #[serde(rename = "bridge.hello")]
     Hello {},
+    #[serde(rename = "flow.transfer.cancel")]
+    TransferCancel { operation_id: String },
+    #[serde(rename = "shift.open")]
+    ShiftOpen {},
+    #[serde(rename = "ctrl.open")]
+    CtrlOpen {},
+    #[serde(rename = "run.open")]
+    RunOpen {},
+    #[serde(rename = "hub.open")]
+    HubOpen {},
+    #[serde(rename = "srez.settings.open")]
+    CaptureSettings {},
+    #[serde(rename = "clip.history.open")]
+    ClipOpen {},
+    #[serde(rename = "bridge.launch")]
+    Launch { app: AppId },
+    #[serde(rename = "bridge.catalog")]
+    Catalog {},
     #[serde(rename = "app.activate")]
     Activate {},
     #[serde(rename = "app.update_readiness")]
@@ -191,6 +210,15 @@ impl Request {
         if !matches!(
             wire.action.as_str(),
             "bridge.hello"
+                | "flow.transfer.cancel"
+                | "shift.open"
+                | "ctrl.open"
+                | "run.open"
+                | "hub.open"
+                | "srez.settings.open"
+                | "clip.history.open"
+                | "bridge.launch"
+                | "bridge.catalog"
                 | "app.activate"
                 | "app.update_readiness"
                 | "srez.capture.open"
@@ -244,7 +272,9 @@ impl Request {
             {
                 Err(Error::Arguments)
             }
-            Action::TransferStatus { operation_id } if !is_id(operation_id) => {
+            Action::TransferCancel { operation_id } | Action::TransferStatus { operation_id }
+                if !is_id(operation_id) =>
+            {
                 Err(Error::Arguments)
             }
             _ => Ok(()),

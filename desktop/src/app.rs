@@ -17,10 +17,22 @@ use native_ui::{
 
 pub fn run() {
     let initial = match std::env::args_os().nth(1) {
+        Some(arg) if arg == "--native-register" => {
+            std::process::exit(i32::from(
+                native_contracts::runtime::register_self("native.pack").is_err(),
+            ));
+        }
         Some(arg) if arg == "--native-request" => {
-            let Ok(request) = read_frame(&mut io::stdin().lock()) else {
-                std::process::exit(2);
-            };
+            let request = read_frame(&mut io::stdin().lock()).unwrap_or_else(|err| {
+                eprintln!("Pack: {err}");
+                std::process::exit(20);
+            });
+            if !matches!(request.action, Action::OpenArchive { .. }) {
+                std::process::exit(21);
+            }
+            if native_contracts::runtime::acknowledge(&request, io::stdout().lock()).is_err() {
+                std::process::exit(22);
+            }
             let Action::OpenArchive { archive } = request.action else {
                 std::process::exit(2);
             };

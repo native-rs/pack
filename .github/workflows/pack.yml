@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.100.1 --profile minimal
-      - run: cargo build --locked --release -p pack-desktop
+      - run: cargo build --locked --release -p pack-desktop --bins --example bridge_client
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -44,7 +44,7 @@ jobs:
       - name: Verify typed ZIP request and repeated extraction
         shell: powershell
         timeout-minutes: 2
-        run: ./scripts/preview-window.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews/request" -NativeRequest
+        run: ./scripts/preview-window.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews/request" -BridgeClient "$pwd/target/release/examples/bridge_client.exe"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -50,6 +50,7 @@ Name: "{autoprograms}\native\Pack"; Filename: "{app}\Pack.exe"; IconFilename: "{
 Name: "{autodesktop}\Pack"; Filename: "{app}\Pack.exe"; IconFilename: "{app}\Pack.ico"; Tasks: desktopicon
 
 [Run]
+Filename: "{app}\Pack.exe"; Parameters: "--native-register"; Flags: runhidden waituntilterminated
 Filename: "{app}\Pack.exe"; Description: "Открыть Pack"; Flags: nowait postinstall skipifsilent
 
 [Messages]
