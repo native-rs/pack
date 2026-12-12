@@ -9,7 +9,7 @@ use std::{
 
 use gpui::{prelude::*, *};
 use native_contracts::{Action, read_frame};
-use native_pack::{Entry, Progress, create, extract_beside, list_with_cancel};
+use native_pack::{Entry, Format, Progress, create, extract_beside, list_with_cancel};
 use native_ui::{
     Button, ColorScheme, Interaction,
     gpui_kit::{NativeTheme, gpui_rgb},
@@ -89,6 +89,9 @@ struct PackWindow {
     focus: FocusHandle,
     open_focus: FocusHandle,
     create_focus: FocusHandle,
+    folder_focus: FocusHandle,
+    formats: [FocusHandle; 3],
+    format: Format,
     extract_focus: FocusHandle,
     cancel_focus: FocusHandle,
 }
@@ -107,6 +110,9 @@ impl PackWindow {
             focus: cx.focus_handle(),
             open_focus: cx.focus_handle().tab_stop(true),
             create_focus: cx.focus_handle().tab_stop(true),
+            folder_focus: cx.focus_handle().tab_stop(true),
+            formats: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            format: Format::Zip,
             extract_focus: cx.focus_handle().tab_stop(true),
             cancel_focus: cx.focus_handle().tab_stop(true),
         };
@@ -125,7 +131,7 @@ impl PackWindow {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Открыть архив ZIP".into()),
+            prompt: Some("Открыть ZIP, TAR или TAR.GZ".into()),
         });
         cx.spawn_in(window, async move |entity, cx| match dialog.await {
             Ok(Ok(Some(paths))) => {
@@ -144,15 +150,22 @@ impl PackWindow {
         .detach();
     }
 
-    fn choose_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_sources(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         let dialog = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !folders,
+            directories: folders,
             multiple: true,
-            prompt: Some("Выбрать файлы для ZIP".into()),
+            prompt: Some(
+                if folders {
+                    "Выбрать папки"
+                } else {
+                    "Выбрать файлы"
+                }
+                .into(),
+            ),
         });
         cx.spawn_in(window, async move |entity, cx| {
             if let Ok(Ok(Some(paths))) = dialog.await
@@ -176,15 +189,13 @@ impl PackWindow {
             .first()
             .and_then(|path| path.parent())
             .unwrap_or(Path::new("."));
-        let dialog = cx.prompt_for_new_path(start, Some("Архив.zip"));
+        let format = self.format;
+        let suggested = format!("Архив{}", format.suffix());
+        let dialog = cx.prompt_for_new_path(start, Some(&suggested));
         cx.spawn_in(window, async move |entity, cx| {
             if let Ok(Ok(Some(mut path))) = dialog.await {
-                if path
-                    .extension()
-                    .is_none_or(|suffix| !suffix.eq_ignore_ascii_case("zip"))
-                {
-                    let path_name = path.as_mut_os_string();
-                    path_name.push(".zip");
+                if Format::from_path(&path).is_none() {
+                    path.as_mut_os_string().push(format.suffix());
                 }
                 let _ = entity.update_in(cx, |this, window, cx| {
                     this.create_archive(sources, path, window, cx);
@@ -247,7 +258,7 @@ impl PackWindow {
             return;
         }
         window.focus(&self.cancel_focus, cx);
-        let (token, progress) = self.start_job("Создаю ZIP…", cx);
+        let (token, progress) = self.start_job("Создаю архив…", cx);
         let output = path.clone();
         let task = cx.background_spawn(async move {
             let cancelled = || token.load(Ordering::Relaxed);
@@ -261,7 +272,7 @@ impl PackWindow {
                 match result {
                     Ok(_) => this.load(path, window, cx),
                     Err(error) => {
-                        this.status = operation_error("Не удалось создать ZIP", error);
+                        this.status = operation_error("Не удалось создать архив", error);
                         cx.notify();
                     }
                 }
@@ -416,6 +427,43 @@ impl Render for PackWindow {
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned());
 
+        let mut formats = theme.toolbar().flex_shrink_0().child(
+            div()
+                .text_size(px(13.))
+                .text_color(gpui_rgb(theme.tokens.colors.muted))
+                .child("Новый архив")
+                .mr(px(8.)),
+        );
+        for (i, (fmt, id)) in [
+            (Format::Zip, "zip"),
+            (Format::Tar, "tar"),
+            (Format::TarGz, "gzip"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            formats = formats.child(
+                command_button(
+                    theme,
+                    if self.format == fmt {
+                        Button::Primary
+                    } else {
+                        Button::Quiet
+                    },
+                    button_state(&self.formats[i], window, self.busy),
+                    fmt.label(),
+                    id,
+                )
+                .track_focus(&self.formats[i])
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !this.busy {
+                        this.format = fmt;
+                        window.focus(&this.formats[i], cx);
+                        cx.notify();
+                    }
+                })),
+            );
+        }
         let commands = theme
             .toolbar()
             .flex_shrink_0()
@@ -424,7 +472,7 @@ impl Render for PackWindow {
                     theme,
                     Button::Primary,
                     button_state(&self.open_focus, window, self.busy),
-                    "Открыть ZIP",
+                    "Открыть",
                     "open",
                 )
                 .track_focus(&self.open_focus)
@@ -435,11 +483,24 @@ impl Render for PackWindow {
                     theme,
                     Button::Quiet,
                     button_state(&self.create_focus, window, self.busy),
-                    "Создать ZIP",
+                    "Из файлов",
                     "create",
                 )
                 .track_focus(&self.create_focus)
-                .on_click(cx.listener(|this, _, window, cx| this.choose_sources(window, cx))),
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.choose_sources(false, window, cx)),
+                ),
+            )
+            .child(
+                command_button(
+                    theme,
+                    Button::Quiet,
+                    button_state(&self.folder_focus, window, self.busy),
+                    "Из папок",
+                    "folders",
+                )
+                .track_focus(&self.folder_focus)
+                .on_click(cx.listener(|this, _, window, cx| this.choose_sources(true, window, cx))),
             )
             .child(div().flex_1())
             .when(self.cancel.is_some(), |bar| {
@@ -506,7 +567,7 @@ impl Render for PackWindow {
                         } else if self.archive.is_some() {
                             "В архиве нет файлов"
                         } else {
-                            "Открой ZIP, чтобы увидеть его содержимое"
+                            "Открой ZIP, TAR или TAR.GZ либо выбери файлы для нового архива"
                         }),
                 )
             })
@@ -532,16 +593,30 @@ impl Render for PackWindow {
                     "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
                     "o" if event.keystroke.modifiers.control => this.choose_archive(window, cx),
+                    "n" if event.keystroke.modifiers.control => {
+                        this.choose_sources(event.keystroke.modifiers.shift, window, cx)
+                    }
                     "escape" => this.cancel_job(cx),
                     _ => {}
                 }
             }))
             .child(commands)
+            .child(formats)
             .child(content)
             .when_some(self.fraction, |view, fraction| {
                 view.child(theme.progress(fraction).flex_shrink_0())
             })
-            .child(theme.status_bar(self.status.clone(), "ZIP").flex_shrink_0())
+            .child(
+                theme
+                    .status_bar(
+                        self.status.clone(),
+                        self.archive
+                            .as_deref()
+                            .and_then(Format::from_path)
+                            .map_or("Pack", Format::label),
+                    )
+                    .flex_shrink_0(),
+            )
     }
 }
 
