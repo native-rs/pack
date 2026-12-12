@@ -65,7 +65,11 @@ pub const COMPONENTS: &[Component] = &[
         name: "Flow",
         exe: "Flow.exe",
         default_dir: "native/Flow",
-        actions: &[],
+        actions: &[
+            "flow.transfer.submit",
+            "flow.transfer.get_status",
+            "flow.transfer.cancel",
+        ],
     },
     Component {
         id: "native.shift",
@@ -146,14 +150,16 @@ impl Catalog {
     /// Installers write one UTF-8 absolute executable path per component.
     pub fn find(&self, id: &str) -> Option<Installation> {
         let c = component(id)?;
-        let registered=fs::File::open(self.marker(c,"path")).ok().and_then(|f|{
- let mut s=String::new();f.take(131073).read_to_string(&mut s).ok()?;
- if s.len()>131072{return None}let p=PathBuf::from(s.trim_start_matches('\u{feff}').trim_end());
- if !p.is_absolute()||p.components().any(|e|matches!(e,std::path::Component::ParentDir))||!p.file_name()?.to_str()?.eq_ignore_ascii_case(c.exe){return None}
- #[cfg(windows)]
- if !matches!(p.components().next(),Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(),std::path::Prefix::Disk(_))){return None}
- Some(p)
- }).filter(|p|p.is_file());
+        let registered = fs::File::open(self.marker(c, "path")).ok().and_then(|f| {
+            let mut s=String::new();
+            f.take(131073).read_to_string(&mut s).ok()?;
+            if s.len()>131072 {return None;}
+            let p = PathBuf::from(s.trim_start_matches('\u{feff}').trim_end());
+            if !p.is_absolute() || p.components().any(|e|matches!(e,std::path::Component::ParentDir)) || !p.file_name()?.to_str()?.eq_ignore_ascii_case(c.exe) { return None; }
+            #[cfg(windows)]
+            if !matches!(p.components().next(),Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(),std::path::Prefix::Disk(_))) { return None; }
+            Some(p)
+        }).filter(|p|p.is_file());
         let managed = registered.is_some();
         let exe = registered
             .unwrap_or_else(|| self.root.join("Programs").join(c.default_dir).join(c.exe));

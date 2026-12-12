@@ -1,5 +1,6 @@
 //! Versioned local service contracts.
 
+pub mod flow;
 pub mod runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
