@@ -11,6 +11,7 @@ permissions:
 jobs:
   verify:
     strategy:
+      fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
@@ -28,6 +29,7 @@ jobs:
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo build --locked --release -p pack-desktop
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: pack-windows-x64
           path: target/release/pack-desktop.exe
@@ -36,8 +38,15 @@ jobs:
       - name: Open a ZIP on the Windows desktop
         shell: powershell
         timeout-minutes: 2
-        run: ./scripts/preview-window.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews"
+        run: |
+          $exe = "$pwd/target/release/pack-desktop.exe"
+          ./scripts/preview-window.ps1 -Executable $exe -Output "$pwd/previews"
+      - name: Verify typed ZIP request and repeated extraction
+        shell: powershell
+        timeout-minutes: 2
+        run: ./scripts/preview-window.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews/request" -NativeRequest
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: pack-window
           path: previews/

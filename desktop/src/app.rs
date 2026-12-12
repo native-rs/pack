@@ -279,7 +279,10 @@ impl PackWindow {
                     Ok((progress, destination)) => format!(
                         "Извлечено файлов: {} · Папка «{}»",
                         progress.files,
-                        destination.file_name().unwrap_or_default().to_string_lossy()
+                        destination
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
                     ),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                         "Извлечение отменено. Готовые файлы сохранены".into()
@@ -584,7 +587,9 @@ fn command_button(
 fn operation_error(label: &str, error: io::Error) -> String {
     match error.kind() {
         io::ErrorKind::Interrupted => "Операция отменена".into(),
-        io::ErrorKind::StorageFull => "Недостаточно места. Освободи место на диске и повтори".into(),
+        io::ErrorKind::StorageFull => {
+            "Недостаточно места. Освободи место на диске и повтори".into()
+        }
         io::ErrorKind::PermissionDenied => "Нет доступа. Проверь права на файл и папку".into(),
         _ => format!("{label}. {error}"),
     }
