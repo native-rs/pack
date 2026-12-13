@@ -7,9 +7,9 @@
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="media/pack-icon-dark.svg"><img src="media/pack-icon-light.svg" width="24" height="24" alt=""></picture> Открой архив и сразу увидишь, что внутри. Собери файлы в один архив для отправки или распакуй полученный архив в соседнюю папку.
 
-**[Скачать Pack 0.3.0 Preview для Windows 11 x64](https://github.com/native-rs/pack/releases/download/v0.3.0/Pack-Preview-Setup-0.3.0-x64.exe)** · [SHA-256](https://github.com/native-rs/pack/releases/download/v0.3.0/Pack-Preview-Setup-0.3.0-x64.exe.sha256) · [Все выпуски](https://github.com/native-rs/pack/releases) · [Сообщить о проблеме](https://github.com/native-rs/pack/issues/new)
+**[Скачать Pack 0.3.1 Preview для Windows 11 x64](https://github.com/native-rs/pack/releases/download/v0.3.1/Pack-Preview-Setup-0.3.1-x64.exe)** · [SHA-256](https://github.com/native-rs/pack/releases/download/v0.3.1/Pack-Preview-Setup-0.3.1-x64.exe.sha256) · [Все выпуски](https://github.com/native-rs/pack/releases) · [Сообщить о проблеме](https://github.com/native-rs/pack/issues/new)
 
-## Pack 0.3.0 Preview
+## Pack 0.3.1 Preview
 
 Открой ZIP, 7z, RAR, TAR, TAR.GZ или TGZ через Ctrl+O. Чтобы собрать архив, выбери формат в строке «Новый архив» и нажми «Из файлов» или «Из папок». Клавиши Ctrl+N и Ctrl+Shift+N открывают соответствующие диалоги. В окне сохранения можно изменить расширение на другое из поддерживаемых.
 

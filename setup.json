@@ -1,0 +1,12 @@
+{
+  "id": "native.pack",
+  "name": "Pack",
+  "version": "0.0.0",
+  "summary": "Архиватор",
+  "exe": "Pack.exe",
+  "dir": "native\\Pack Preview",
+  "arp": "native.Pack.Preview_is1",
+  "display": "Pack Preview",
+  "register": ["--native-register"],
+  "obsolete": ["WebView2Loader.dll"]
+}
