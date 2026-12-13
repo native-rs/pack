@@ -10,6 +10,9 @@ permissions:
   actions: read
   contents: read
 
+env:
+  NATIVE_SETUP_REV: 2854a4a754d070db15866ab7317e60e39a7a9147
+
 jobs:
   verify:
     strategy:
@@ -54,29 +57,52 @@ jobs:
           path: previews/
           if-no-files-found: error
 
+      - name: Get the native. installer
+        id: setup-tool
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/native-setup.exe
+          key: native-setup-${{ env.NATIVE_SETUP_REV }}
+      - if: steps.setup-tool.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/native-rs/sdk --rev $env:NATIVE_SETUP_REV native-setup --locked
       - name: Package native. Preview
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
           if (!$version) { throw 'No Cargo package version' }
-          $compiler = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
-          if (!(Test-Path $compiler)) {
-            choco install nsis -y --no-progress
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          New-Item dist/packages -ItemType Directory -Force | Out-Null
           $stage = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/preview-files"
           Copy-Item target/release/pack-desktop.exe "$stage/Pack.exe"
-          Copy-Item installer/art/pack.ico "$stage/app.ico"
           Copy-Item installer/gpui-apache.txt "$stage/gpui-apache.txt"
-          & $compiler /V2 /DAPP=Pack "/DVER=$version" /DEXE=Pack.exe "/DSRC=$stage" "/DSUMMARY=Архиватор" scripts/client-preview.nsi
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $asset = Get-Item "dist/packages/Pack-Preview-Setup-$version-x64.exe"
-          if (!$asset.Length) { throw 'Empty installer' }
+          $manifest = Get-Content setup.json -Raw | ConvertFrom-Json
+          $manifest.version = $version
+          $file = "$env:RUNNER_TEMP/setup.json"
+          [IO.File]::WriteAllText($file, ($manifest | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
+          New-Item dist/packages -ItemType Directory -Force | Out-Null
+          $asset = "$pwd/dist/packages/Pack-Preview-Setup-$version-x64.exe"
+          native-setup pack --manifest $file --payload $stage --out $asset | Out-Host
+          if ($LASTEXITCODE -or !(Get-Item $asset).Length) { throw 'Empty installer' }
+      - name: Install, update and remove Pack Preview
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Wait([string]$File) {
+            $p = Start-Process $File -ArgumentList '/silent' -PassThru
+            $null = $p.Handle
+            if (!$p.WaitForExit(120000)) { $p.Kill(); throw "$File did not finish" }
+            if ($p.ExitCode) { throw "$File exited with $($p.ExitCode)" }
+          }
+          $setup = (Get-Item dist/packages/Pack-Preview-Setup-*-x64.exe).FullName
+          $dir = "$env:LOCALAPPDATA\Programs\native\Pack Preview"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\native.Pack.Preview_is1'
+          Invoke-Wait $setup
+          if (!(Test-Path "$dir\Pack.exe") -or !(Get-ItemProperty $key).DisplayVersion) { throw 'installation failed' }
+          Set-Content "$dir\user.txt" keep
+          Invoke-Wait $setup
+          if (!(Test-Path "$dir\Pack.exe")) { throw 'update failed' }
+          Invoke-Wait "$dir\Uninstall.exe"
+          if ((Test-Path "$dir\Pack.exe") -or (Test-Path $key) -or !(Test-Path "$dir\user.txt")) { throw 'uninstall failed' }
       - uses: actions/upload-artifact@v5
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
           name: preview-setup
           path: dist/packages/Pack-Preview-Setup-*-x64.exe
