@@ -75,10 +75,12 @@ struct PackWindow {
     cancel: Option<Arc<AtomicBool>>,
     format: Format,
     focus: FocusHandle,
+    open_focus: FocusHandle,
 }
 
 impl PackWindow {
     fn new(initial: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let open_focus = cx.focus_handle().tab_stop(true);
         let mut view = Self {
             archive: None,
             entries: Vec::new(),
@@ -89,9 +91,12 @@ impl PackWindow {
             cancel: None,
             format: Format::Zip,
             focus: cx.focus_handle(),
+            open_focus: open_focus.clone(),
         };
         if let Some(path) = initial {
             view.load(path, window, cx);
+        } else {
+            window.focus(&open_focus, cx);
         }
         view
     }
@@ -197,8 +202,8 @@ impl PackWindow {
         });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
-            let _ = entity.update_in(cx, |this, _, cx| {
-                this.finish_job();
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.finish_job(window, cx);
                 match result {
                     Ok((entries, total)) => {
                         this.total_bytes = total;
@@ -237,7 +242,7 @@ impl PackWindow {
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
             let _ = entity.update_in(cx, |this, window, cx| {
-                this.finish_job();
+                this.finish_job(window, cx);
                 match result {
                     Ok(_) => this.load(path, window, cx),
                     Err(error) => {
@@ -265,8 +270,8 @@ impl PackWindow {
         });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
-            let _ = entity.update_in(cx, |this, _, cx| {
-                this.finish_job();
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.finish_job(window, cx);
                 this.status = match result {
                     Ok((progress, destination)) => format!(
                         "Извлечено файлов: {} · Папка «{}»",
@@ -330,10 +335,11 @@ impl PackWindow {
         (token, report)
     }
 
-    fn finish_job(&mut self) {
+    fn finish_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = false;
         self.cancel = None;
         self.fraction = None;
+        window.focus(&self.open_focus, cx);
     }
 
     fn cancel_job(&mut self, cx: &mut Context<Self>) {
@@ -390,7 +396,7 @@ impl Drop for PackWindow {
 }
 
 impl Render for PackWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = NativeTheme::get(cx).tokens;
         let c = t.colors;
         let m = t.metrics;
@@ -415,6 +421,7 @@ impl Render for PackWindow {
             .child(
                 Button::new("open", "Открыть")
                     .primary()
+                    .focus(self.open_focus.clone(), self.open_focus.is_focused(window))
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.choose_archive(window, cx))),
             )

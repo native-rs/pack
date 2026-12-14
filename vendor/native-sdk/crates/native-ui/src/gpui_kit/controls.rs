@@ -117,10 +117,21 @@ pub(crate) fn pressable(
         .hover(move |s| s.bg(fill(hover.fill)))
         .active(move |s| s.bg(fill(pressed.fill)));
     if let Some(on_click) = on_click {
-        element = element.on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            on_click(event, window, cx)
-        });
+        let key_click = on_click.clone();
+        element = element
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                on_click(event, window, cx)
+            })
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                {
+                    cx.stop_propagation();
+                    key_click(&ClickEvent::default(), window, cx);
+                }
+            });
     }
     element
 }
