@@ -1,6 +1,7 @@
 {
   "schema_version": 2,
-  "revision": "2.5.0",
+  "revision": "2.9.0",
+  "release": "1.0.0",
   "style": "native-flat",
   "light": {
     "canvas": "#F3F3F3",
@@ -58,8 +59,71 @@
     "success": "#6CCB5F",
     "success_fill": "#1E3A24"
   },
+  "accents": {
+    "graphite": {
+      "light": {
+        "action": "#2E2E30",
+        "action_hover": "#424245",
+        "action_pressed": "#1F1F21",
+        "action_text": "#FFFFFF"
+      },
+      "dark": {
+        "action": "#DCDCDC",
+        "action_hover": "#ECECEC",
+        "action_pressed": "#C6C6C6",
+        "action_text": "#1A1A1A"
+      }
+    },
+    "green": {
+      "light": {
+        "action": "#1F6B45",
+        "action_hover": "#357A58",
+        "action_pressed": "#1A5B3B",
+        "action_text": "#FFFFFF"
+      },
+      "dark": {
+        "action": "#8FD3A8",
+        "action_hover": "#ABDEBE",
+        "action_pressed": "#7EBA94",
+        "action_text": "#1A1A1A"
+      }
+    },
+    "orange": {
+      "light": {
+        "action": "#9A4A12",
+        "action_hover": "#A45C2A",
+        "action_pressed": "#833F0F",
+        "action_text": "#FFFFFF"
+      },
+      "dark": {
+        "action": "#F0B27A",
+        "action_hover": "#F4C59B",
+        "action_pressed": "#D39D6B",
+        "action_text": "#1A1A1A"
+      }
+    },
+    "rose": {
+      "light": {
+        "action": "#A3324A",
+        "action_hover": "#AC465C",
+        "action_pressed": "#8B2A3F",
+        "action_text": "#FFFFFF"
+      },
+      "dark": {
+        "action": "#F0A0B0",
+        "action_hover": "#F4B8C4",
+        "action_pressed": "#D38D9B",
+        "action_text": "#1A1A1A"
+      }
+    }
+  },
   "backdrop": {
     "default": "mica_alt",
+    "materials": [
+      "mica_alt",
+      "mica",
+      "solid"
+    ],
     "light_tint": "#F3F3F3",
     "light_opacity": 0.85,
     "dark_tint": "#202020",
@@ -67,13 +131,20 @@
     "popup_light_opacity": 0.98,
     "popup_dark_opacity": 0.98
   },
+  "wash": {
+    "light_tint": "#000000",
+    "light_hover_opacity": 0.05,
+    "dark_tint": "#FFFFFF",
+    "dark_hover_opacity": 0.04,
+    "disabled_opacity": 0.55
+  },
   "metrics": {
     "gap_xs": 4,
     "gap_sm": 8,
     "gap_md": 12,
     "gap_lg": 16,
     "gap_xl": 24,
-    "button_height": 30,
+    "button_height": 32,
     "compact_height": 28,
     "row_height": 32,
     "roomy_row_height": 40,
@@ -85,9 +156,55 @@
     "window_radius": 8,
     "hairline_width": 1,
     "focus_width": 2,
-    "indicator_width": 3,
-    "indicator_height": 16,
-    "progress_height": 3
+    "progress_height": 3,
+    "compact_row_height": 26,
+    "two_line_row_height": 54,
+    "two_line_compact_row_height": 44,
+    "tile_min_width": 260,
+    "tile_height": 108,
+    "menu_row_height": 32,
+    "menu_compact_row_height": 28,
+    "menu_item_radius": 4,
+    "menu_edge": 8,
+    "menu_scrollbar_gutter": 10,
+    "menu_max_width": 440,
+    "tab_height": 28,
+    "tab_min_width": 72,
+    "tab_max_width": 220,
+    "sidebar_min_width": 160,
+    "sidebar_max_width": 420,
+    "rail_width": 56,
+    "titlebar_compact_height": 32,
+    "address_height": 48,
+    "address_compact_height": 40,
+    "command_bar_height": 44,
+    "command_bar_compact_height": 38,
+    "nav_item_height": 36,
+    "nav_item_gap": 2,
+    "settings_nav_width": 232,
+    "settings_nav_strip_width": 60,
+    "settings_nav_strip_below": 640,
+    "settings_row_min_height": 54,
+    "settings_row_padding": 12,
+    "settings_section_gap": 20,
+    "switch_width": 40,
+    "switch_height": 20,
+    "switch_thumb": 12,
+    "switch_inset": 3,
+    "slider_width": 220,
+    "slider_height": 24,
+    "slider_track": 4,
+    "slider_thumb": 18,
+    "field_icon_size": 14,
+    "popup_gap": 4,
+    "dialog_width": 440,
+    "dialog_max_width": 560,
+    "dialog_padding": 24,
+    "window_min_width": 360,
+    "window_min_height": 240,
+    "sidebar_rail_below": 720,
+    "command_labels_below": 560,
+    "settings_stack_below": 480
   },
   "type": {
     "family": "Segoe UI Variable",
@@ -106,6 +223,20 @@
   "motion": {
     "control_ms": 90,
     "popup_ms": 130,
-    "panel_ms": 160
+    "panel_ms": 160,
+    "highlight_ms": 120,
+    "submenu_delay_ms": 220
+  },
+  "density": {
+    "default": "comfortable",
+    "compact": {
+      "row_height": "compact_row_height",
+      "two_line_row_height": "two_line_compact_row_height",
+      "toolbar_height": "titlebar_compact_height",
+      "address_height": "address_compact_height",
+      "command_bar_height": "command_bar_compact_height",
+      "menu_row_height": "menu_compact_row_height",
+      "button_height": "compact_height"
+    }
   }
 }

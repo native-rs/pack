@@ -1,24 +1,16 @@
 [package]
 name = "native-ui"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-repository.workspace = true
-publish.workspace = true
+version = "1.0.0"
+edition = "2024"
+publish = false
 
 [features]
 inter = []
-gpui = ["dep:gpui"]
+gpui = ["dep:gpui", "dep:unicode-segmentation"]
 
 [dependencies]
-gpui = { version = "0.3", optional = true }
-
-[target.'cfg(windows)'.dev-dependencies]
-gpui_platform = "0.3"
+gpui = { version = "=0.3.0", optional = true }
+unicode-segmentation = { version = "1", optional = true }
 
 [build-dependencies]
-serde_json.workspace = true
-
-[[example]]
-name = "showcase"
-required-features = ["gpui"]
+serde_json = "1"

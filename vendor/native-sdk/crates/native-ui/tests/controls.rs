@@ -1,4 +1,4 @@
-use native_ui::{Button, ColorScheme, Interaction, Theme};
+use native_ui::{ButtonKind as Button, ColorScheme, Interaction, Theme};
 
 #[test]
 fn light_and_dark_actions_meet_wcag_aa_contrast() {
@@ -89,6 +89,18 @@ fn focus_row_and_input_states_work_in_both_themes() {
             ..Default::default()
         });
         assert_eq!(row.fill, theme.colors.hover);
+        // The wash gives the paper's hover colour, and a hover that shows on the canvas and the panel.
+        let near = |a: native_ui::Rgb, b: native_ui::Rgb| {
+            (0..3).all(|i| (a.hex() >> (i * 8) & 255).abs_diff(b.hex() >> (i * 8) & 255) <= 1)
+        };
+        assert!(near(
+            theme.hover_over(theme.colors.paper),
+            theme.colors.hover
+        ));
+        for surface in [theme.colors.canvas, theme.colors.panel] {
+            let shown = theme.hover_over(surface);
+            assert!((shown.hex() & 255).abs_diff(surface.hex() & 255) >= 8);
+        }
 
         let input = theme.input(Interaction {
             keyboard_focus: true,
@@ -125,13 +137,31 @@ fn toolbar_buttons_are_flat_and_icons_are_unique_private_use_glyphs() {
         assert!(theme.colors.selected.contrast(theme.colors.action) >= 3.0);
     }
 
-    let points: HashSet<char> = Icon::ALL.iter().map(|icon| icon.code_point()).collect();
-    assert_eq!(points.len(), Icon::ALL.len());
-    assert!(
-        points
-            .iter()
-            .all(|point| ('\u{E000}'..='\u{F8FF}').contains(point))
-    );
+    let names: HashSet<&str> = Icon::ALL.iter().map(|icon| icon.name()).collect();
+    assert_eq!(names.len(), Icon::ALL.len());
+    // Every command icon is an SVG from the Fluent set; only the window buttons are font glyphs.
+    for icon in Icon::ALL {
+        let window = matches!(
+            icon,
+            Icon::WindowMinimize | Icon::WindowMaximize | Icon::WindowRestore | Icon::WindowClose
+        );
+        match icon.svg() {
+            Some(data) => {
+                assert!(!window);
+                let text = std::str::from_utf8(data).unwrap();
+                assert!(
+                    text.contains("viewBox=\"0 0 16 16\"")
+                        || text.contains("viewBox=\"0 0 20 20\""),
+                    "{icon:?}"
+                );
+                assert!(text.contains("currentColor"), "{icon:?}");
+            }
+            None => {
+                assert!(window, "{icon:?}");
+                assert!(icon.glyph().is_some());
+            }
+        }
+    }
 }
 
 #[test]
@@ -157,5 +187,13 @@ fn unavailable_controls_ignore_keyboard_and_pointer_states() {
             }
             assert_eq!(theme.input(state).border, Some(theme.colors.edge));
         }
+    }
+}
+
+#[test]
+fn selection_remains_distinct_from_hover() {
+    for theme in [native_ui::Theme::LIGHT, native_ui::Theme::DARK] {
+        assert!(theme.colors.selected.contrast(theme.colors.hover) >= 1.2);
+        assert!(theme.colors.action.contrast(theme.colors.selected) >= 3.0);
     }
 }
