@@ -74,6 +74,7 @@ struct PackWindow {
     busy: bool,
     cancel: Option<Arc<AtomicBool>>,
     format: Format,
+    focus: FocusHandle,
 }
 
 impl PackWindow {
@@ -87,6 +88,7 @@ impl PackWindow {
             busy: false,
             cancel: None,
             format: Format::Zip,
+            focus: cx.focus_handle(),
         };
         if let Some(path) = initial {
             view.load(path, window, cx);
@@ -183,7 +185,7 @@ impl PackWindow {
         self.archive = None;
         self.entries.clear();
         self.total_bytes = 0;
-        let (token, _) = self.start_job("Читаю содержимое…", cx);
+        let (token, _) = self.start_job("Читаю содержимое…", window, cx);
         let input = path.clone();
         let task = cx.background_spawn(async move {
             let entries = list_with_cancel(&input, || token.load(Ordering::Relaxed))?;
@@ -226,7 +228,7 @@ impl PackWindow {
         if self.busy {
             return;
         }
-        let (token, progress) = self.start_job("Создаю архив…", cx);
+        let (token, progress) = self.start_job("Создаю архив…", window, cx);
         let output = path.clone();
         let task = cx.background_spawn(async move {
             let cancelled = || token.load(Ordering::Relaxed);
@@ -255,7 +257,7 @@ impl PackWindow {
         let Some(path) = self.archive.clone() else {
             return;
         };
-        let (token, progress) = self.start_job("Извлекаю файлы…", cx);
+        let (token, progress) = self.start_job("Извлекаю файлы…", window, cx);
         self.fraction = (self.total_bytes > 0).then_some(0.0);
         let task = cx.background_spawn(async move {
             let cancelled = || token.load(Ordering::Relaxed);
@@ -288,9 +290,11 @@ impl PackWindow {
     fn start_job(
         &mut self,
         status: &'static str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Arc<AtomicBool>, impl FnMut(PackProgress) + use<>) {
         self.busy = true;
+        window.focus(&self.focus, cx);
         self.status = status.into();
         let token = Arc::new(AtomicBool::new(false));
         self.cancel = Some(token.clone());
@@ -486,6 +490,7 @@ impl Render for PackWindow {
             .min_h_0()
             .flex()
             .flex_col()
+            .track_focus(&self.focus)
             .child(commands)
             .child(formats);
 
