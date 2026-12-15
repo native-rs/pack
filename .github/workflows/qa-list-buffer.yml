@@ -1,0 +1,63 @@
+name: Pack production list stdout A/B (no release)
+
+on:
+  push:
+    branches: [qa/pack-list-buffer]
+
+permissions:
+  contents: read
+
+jobs:
+  production-list:
+    if: github.repository == 'native-rs/pack' && github.event_name == 'push' && github.ref == 'refs/heads/qa/pack-list-buffer' && !github.event.deleted
+    runs-on: windows-2025
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BASE: b448700dc366276c70436598a613c72d7d56208b
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: b448700dc366276c70436598a613c72d7d56208b
+          path: baseline
+          persist-credentials: false
+      - name: Require only the isolated production CLI edit and QA files
+        run: |
+          $parents = (git show -s --format=%P HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $parents -cne $env:BASE) { throw 'Expected one pilot commit on released Pack 0.3.1.' }
+          $reference = (git -C baseline rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $reference -cne $env:BASE) { throw 'Baseline did not resolve exactly.' }
+          $expected = @('.github/workflows/qa-list-buffer.yml','scripts/qa/list_buffer_ab.py','src/main.rs')
+          $changed = @(git diff --name-only --no-renames $env:BASE HEAD)
+          if ($LASTEXITCODE -ne 0 -or $null -ne (Compare-Object $expected $changed -CaseSensitive)) { throw 'Out-of-scope change in output-only pilot.' }
+      - name: Compile the real executables with isolated targets
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($variant in 'baseline','buffered') {
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP "pack-list-production-$variant"
+            $manifest = if ($variant -ceq 'baseline') { 'baseline/Cargo.toml' } else { 'Cargo.toml' }
+            cargo +1.100.1 build --release --locked --manifest-path $manifest -p native-pack --bin native-pack
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          cargo +1.100.1 test --release --locked -p native-pack --bin native-pack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify the actual CLI bytes and measure the 40,000-row list through a real pipe
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'pack-list-production-evidence'
+          python ./scripts/qa/list_buffer_ab.py --baseline "$env:RUNNER_TEMP/pack-list-production-baseline/release/native-pack.exe" `
+            --buffered "$env:RUNNER_TEMP/pack-list-production-buffered/release/native-pack.exe" --output "$dir/raw.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: pack-production-list-buffer-windows
+          path: ${{ runner.temp }}/pack-list-production-evidence/*.json
+          retention-days: 7
+          if-no-files-found: warn
