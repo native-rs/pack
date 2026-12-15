@@ -1,9 +1,12 @@
 //! Bounded ZIP chunks and solid 7z blocks, joined in input order. Oversize entries stream
 //! through the ordinary writer. Do not retain file handles for a whole tree.
 use super::*;
-use std::io::Cursor;
+use std::io::{BufReader, Cursor};
 const CHUNK: u64 = 4 * 1024 * 1024;
 const MAX_GROUP: usize = 64;
+// sevenz reads 4 KiB at a time. Give large members read-ahead without
+// retaining entire solid groups. At most one buffer per active worker.
+const SOLID_READ_AHEAD: usize = 64 * 1024;
 type Job = (PathBuf, String, u64);
 
 use sevenz_rust2::{PreparedBlock, SourceReader, prepare_block};
@@ -15,23 +18,83 @@ enum Block {
     Zip(ZipArchive<Cursor<Vec<u8>>>),
     Seven(PreparedBlock),
 }
+// A worker only opens its current input. Do not copy all uncompressed
+// inputs of a solid block into memory before feeding the encoder.
+struct SolidInput {
+    path: PathBuf,
+    file: Option<BufReader<File>>,
+    remaining: u64,
+    eof: bool,
+}
+
+impl SolidInput {
+    fn new(path: PathBuf, len: u64) -> Self {
+        Self {
+            path,
+            file: None,
+            remaining: len,
+            eof: false,
+        }
+    }
+}
+
+impl Read for SolidInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.eof {
+            return Ok(0);
+        }
+        let file = match &mut self.file {
+            Some(file) => file,
+            none => {
+                let read_ahead = if self.remaining >= SOLID_READ_AHEAD as u64 {
+                    SOLID_READ_AHEAD
+                } else {
+                    0
+                };
+                none.insert(BufReader::with_capacity(
+                    read_ahead,
+                    File::open(&self.path)?,
+                ))
+            }
+        };
+        // At the expected end, probe one byte before reporting EOF.
+        // Never feed an extra byte of a growing file to the encoder.
+        let limit = self.remaining.max(1).min(buf.len() as u64) as usize;
+        let got = loop {
+            match file.read(&mut buf[..limit]) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
+        if self.remaining == 0 && got == 0 {
+            self.eof = true;
+            self.file = None;
+            return Ok(0);
+        }
+        if self.remaining == 0 || got == 0 {
+            return Err(invalid("Исходный файл изменился"));
+        }
+        self.remaining -= got as u64;
+        Ok(got)
+    }
+}
+
 fn solid(batch: Vec<Job>) -> io::Result<(Block, u64, u64)> {
     let mut files = Vec::with_capacity(batch.len());
     let mut readers = Vec::with_capacity(batch.len());
     let count = batch.len() as u64;
     let mut total = 0;
     for (path, name, len) in batch {
-        let mut data = Vec::with_capacity(len as usize + 1);
-        File::open(path)?.take(len + 1).read_to_end(&mut data)?;
-        if data.len() as u64 != len {
-            return Err(invalid("Исходный файл изменился"));
-        }
         files.push(ArchiveEntry::new_file(&name));
-        readers.push(SourceReader::new(Cursor::new(data)));
+        readers.push(SourceReader::new(SolidInput::new(path, len)));
         total += len;
     }
     let methods = std::sync::Arc::new(vec![Lzma2Options::from_level(0).into()]);
-    let block = prepare_block(methods, files, readers).map_err(io::Error::other)?;
+    let block = prepare_block(methods, files, readers).map_err(|error| match error {
+        // Preserve the original I/O error (and message) from the lazy input.
+        sevenz_rust2::Error::Io(error, _) => error,
+        other => io::Error::other(other),
+    })?;
     Ok((Block::Seven(block), total, count))
 }
 fn compress(batch: Vec<Job>) -> io::Result<(Block, u64, u64)> {
@@ -141,4 +204,47 @@ pub(super) fn batch(
         Ok(())
     })?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solid_reader_streams_to_exact_eof_and_rejects_a_changed_size() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("input.bin");
+        let mut exact = SolidInput::new(path.clone(), 8193);
+        assert!(exact.file.is_none());
+        assert_eq!(exact.read(&mut [])?, 0); // no open until the first actual read
+        fs::write(&path, vec![23; 8193])?;
+        let mut data = Vec::new();
+        exact.read_to_end(&mut data)?;
+        assert_eq!(data, vec![23; 8193]);
+        assert!(exact.file.is_none()); // release the handle before the next entry
+        assert_eq!(exact.read(&mut [0])?, 0);
+
+        for wrong in [8192, 8194] {
+            let error = SolidInput::new(path.clone(), wrong)
+                .read_to_end(&mut Vec::new())
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_member_rejects_the_entire_prepared_block() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let a = temp.path().join("a.txt");
+        let b = temp.path().join("b.txt");
+        fs::write(&a, b"length stays five")?;
+        fs::write(&b, b"now longer than expected")?;
+        let Err(error) = solid(vec![(a, "a.txt".into(), 17), (b, "b.txt".into(), 1)]) else {
+            panic!("a changed file must reject the entire block");
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "Исходный файл изменился");
+        Ok(())
+    }
 }

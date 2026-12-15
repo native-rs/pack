@@ -1,0 +1,73 @@
+name: Pack 7z solid memory pilot
+
+on:
+  push:
+    branches: [bench/pack-7z-solid-memory]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pack-7z-solid-memory-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACK_REFERENCE: b448700dc366276c70436598a613c72d7d56208b
+
+jobs:
+  compare:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/bench/pack-7z-solid-memory'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require only this Pack 0.3.1 pilot
+        run: |
+          git merge-base --is-ancestor $env:PACK_REFERENCE HEAD
+          if ($LASTEXITCODE) { throw 'Baseline is not an ancestor' }
+          $allowed = @('.github/workflows/7z-solid-memory-pilot.yml','scripts/measure-7z-solid-memory.ps1',
+                       'scripts/7z-solid-memory-fixtures.py','src/parallel.rs')
+          $diff = @(git diff --name-only $env:PACK_REFERENCE HEAD)
+          if ($LASTEXITCODE -or (Compare-Object @($allowed | Sort-Object) @($diff | Sort-Object))) {
+              throw "Unexpected source delta: $($diff -join ', ')"
+          }
+          git worktree add --detach "$env:RUNNER_TEMP/pack-0.3.1-reference" $env:PACK_REFERENCE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build exact baseline and candidate CLI into separate target directories
+        run: |
+          $referenceTarget = "$env:RUNNER_TEMP/pack-7z-reference-target"
+          $candidateTarget = "$env:RUNNER_TEMP/pack-7z-candidate-target"
+          Push-Location "$env:RUNNER_TEMP/pack-0.3.1-reference"
+          try {
+              cargo build --locked --release --target-dir $referenceTarget -p native-pack --bin native-pack
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              Copy-Item -LiteralPath (Join-Path $referenceTarget 'release/native-pack.exe') -Destination "$env:RUNNER_TEMP/pack-031.exe"
+          } finally { Pop-Location }
+          cargo build --locked --release --target-dir $candidateTarget -p native-pack --bin native-pack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath (Join-Path $candidateTarget 'release/native-pack.exe') -Destination "$env:RUNNER_TEMP/pack-7z-solid-candidate.exe"
+          $refHash = (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/pack-031.exe").Hash
+          $candidateHash = (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/pack-7z-solid-candidate.exe").Hash
+          if ($refHash -ceq $candidateHash) { throw 'Baseline and candidate binaries are identical.' }
+          cargo test --locked --release --target-dir $candidateTarget -p native-pack --lib --tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify identical 7z archives, sampled memory, and CPU on NTFS
+        run: |
+          ./scripts/measure-7z-solid-memory.ps1 -Baseline "$env:RUNNER_TEMP/pack-031.exe" `
+            -Candidate "$env:RUNNER_TEMP/pack-7z-solid-candidate.exe" `
+            -Evidence "$env:RUNNER_TEMP/pack-7z-solid-evidence"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pack-7z-solid-windows-evidence
+          path: ${{ runner.temp }}/pack-7z-solid-evidence/*.json
+          if-no-files-found: warn
