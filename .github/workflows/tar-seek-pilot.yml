@@ -1,0 +1,82 @@
+name: Pack plain TAR extraction diagnostic
+
+on:
+  push:
+    branches: [bench/pack-plain-tar-seek]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tar-seek-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACK_REFERENCE: b448700dc366276c70436598a613c72d7d56208b
+
+jobs:
+  compare:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/bench/pack-plain-tar-seek'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require only this Pack 0.3.1 pilot
+        run: |
+          git merge-base --is-ancestor $env:PACK_REFERENCE HEAD
+          if ($LASTEXITCODE) { throw 'Baseline is not an ancestor' }
+          $allowed = @('.github/workflows/tar-seek-pilot.yml','scripts/measure-plain-tar.ps1','scripts/plain-tar-fixture.py','src/tar_io.rs','tests/formats.rs')
+          $diff = @(git diff --name-only $env:PACK_REFERENCE HEAD)
+          if ($LASTEXITCODE -or (Compare-Object @($allowed | Sort-Object) @($diff | Sort-Object))) {
+              throw "Unexpected source delta: $($diff -join ', ')"
+          }
+          git worktree add --detach "$env:RUNNER_TEMP/pack-0.3.1-reference" $env:PACK_REFERENCE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build and verify two different CLI binaries in isolated target trees
+        run: |
+          # These two worktrees share Cargo package IDs. Never reuse Cargo output
+          # files or fingerprints between them, even though the sources differ.
+          $referenceTarget = Join-Path $env:RUNNER_TEMP "pack-tar-seek-baseline-target"
+          $candidateTarget = Join-Path $env:RUNNER_TEMP "pack-tar-seek-candidate-target"
+          if ((Test-Path -LiteralPath $referenceTarget) -or (Test-Path -LiteralPath $candidateTarget)) {
+              throw 'Benchmark targets must both start empty.'
+          }
+          $referenceBin = Join-Path $env:RUNNER_TEMP 'pack-031.exe'
+          $candidateBin = Join-Path $env:RUNNER_TEMP 'pack-candidate.exe'
+          Push-Location "$env:RUNNER_TEMP/pack-0.3.1-reference"
+          try {
+              cargo build --locked --release --target-dir $referenceTarget -p native-pack --bin native-pack
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              Copy-Item -LiteralPath (Join-Path $referenceTarget 'release/native-pack.exe') -Destination $referenceBin
+          } finally { Pop-Location }
+          cargo build --locked --release --target-dir $candidateTarget -p native-pack --bin native-pack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath (Join-Path $candidateTarget 'release/native-pack.exe') -Destination $candidateBin
+          $referenceSha = (Get-FileHash -LiteralPath $referenceBin -Algorithm SHA256).Hash
+          $candidateSha = (Get-FileHash -LiteralPath $candidateBin -Algorithm SHA256).Hash
+          Write-Host "Baseline SHA-256 ($env:PACK_REFERENCE): $referenceSha"
+          Write-Host "Candidate SHA-256 ($env:GITHUB_SHA): $candidateSha"
+          if ($referenceSha -ceq $candidateSha) {
+              throw 'Identical executables: this A/B measurement would be invalid.'
+          }
+          cargo test --locked --release --target-dir $candidateTarget -p native-pack --lib --tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify identical archives and benchmark seven extraction pairs on NTFS
+        run: |
+          ./scripts/measure-plain-tar.ps1 -Baseline "$env:RUNNER_TEMP/pack-031.exe" -Candidate "$env:RUNNER_TEMP/pack-candidate.exe" -Evidence "$env:RUNNER_TEMP/pack-tar-seek-evidence"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pack-tar-seek-windows-evidence
+          path: ${{ runner.temp }}/pack-tar-seek-evidence/*.json
+          if-no-files-found: warn
