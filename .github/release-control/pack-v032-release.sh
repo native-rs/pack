@@ -238,7 +238,7 @@ if [[ "$stage" == draft ]]; then
     echo "Draft ID: $id; exact tag: $tag -> $source_sha"
     echo "Installer SHA-256: $setup_sha"
     echo 'Promotion requires a separate reviewed publish-branch push with the matching draft ID.'
-  } >> "$GITHUB_STEP_SUMMARY"
+  } | tee -a "$GITHUB_STEP_SUMMARY"
   exit 0
 fi
 
