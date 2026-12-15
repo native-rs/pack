@@ -409,6 +409,13 @@ impl Render for PackWindow {
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned());
 
+        let mut open = Button::new("open", "Открыть")
+            .focus(self.open_focus.clone(), self.open_focus.is_focused(window))
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| this.choose_archive(window, cx)));
+        if !can_extract {
+            open = open.primary();
+        }
         let mut commands = div()
             .flex()
             .items_center()
@@ -418,13 +425,7 @@ impl Render for PackWindow {
             .border_b_1()
             .border_color(gpui_rgb(c.rule))
             .flex_shrink_0()
-            .child(
-                Button::new("open", "Открыть")
-                    .primary()
-                    .focus(self.open_focus.clone(), self.open_focus.is_focused(window))
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_archive(window, cx))),
-            )
+            .child(open)
             .child(
                 Button::new("create", "Из файлов")
                     .disabled(self.busy)
