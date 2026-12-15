@@ -21,14 +21,10 @@ jobs:
           ref: b448700dc366276c70436598a613c72d7d56208b
           path: reference
           persist-credentials: false
-      - name: Use one build cache and isolated build outputs
-        shell: pwsh
-        run: |
-          "CARGO_TARGET_DIR=$env:RUNNER_TEMP/pack-zip-pilot-target" |
-              Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
       - name: Build exact Pack 0.3.1 reference
         shell: pwsh
         run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'pack-zip-reference-target'
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/pack-0.3.1" | Out-Null
           cargo build --release --locked --manifest-path reference/Cargo.toml -p native-pack --bin native-pack
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -38,6 +34,7 @@ jobs:
       - name: Build the candidate
         shell: pwsh
         run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'pack-zip-candidate-target'
           cargo build --release --locked -p native-pack --bin native-pack
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --release --locked -p pack-desktop --bin pack-desktop
@@ -45,10 +42,29 @@ jobs:
         shell: pwsh
         timeout-minutes: 6
         run: |
+          $reference = Join-Path $env:RUNNER_TEMP 'pack-0.3.1'
+          $candidate = Join-Path $env:RUNNER_TEMP 'pack-zip-candidate-target/release'
+          $evidence = Join-Path $env:RUNNER_TEMP 'pack-zip-browsing'
+          New-Item -ItemType Directory -Force $evidence | Out-Null
+          $identities = @(
+            foreach ($exe in @('native-pack.exe', 'pack-desktop.exe')) {
+              [pscustomobject]@{
+                name = $exe
+                reference = (Get-FileHash -LiteralPath (Join-Path $reference $exe) -Algorithm SHA256).Hash
+                candidate = (Get-FileHash -LiteralPath (Join-Path $candidate $exe) -Algorithm SHA256).Hash
+              }
+            }
+          )
+          $identities | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'build-identities.json') -Encoding utf8
+          foreach ($identity in $identities) {
+            if ($identity.reference -eq $identity.candidate) {
+              throw ('Reference and candidate are identical: ' + $identity.name)
+            }
+          }
           ./scripts/check-zip-list-window.ps1 `
-            -Reference "$env:RUNNER_TEMP/pack-0.3.1" `
-            -Candidate "$env:CARGO_TARGET_DIR/release" `
-            -Evidence "$env:RUNNER_TEMP/pack-zip-browsing"
+            -Reference $reference `
+            -Candidate $candidate `
+            -Evidence $evidence
       - uses: actions/upload-artifact@v5
         if: always()
         with:
