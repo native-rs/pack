@@ -1,0 +1,104 @@
+name: Pack 0.3.1 combined Windows compatibility
+on:
+  push:
+    branches: [bench/pack-0.3.1-combined]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PACK_REFERENCE: b448700dc366276c70436598a613c72d7d56208b
+  OFFICIAL_7ZR_SHA256: e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc
+
+jobs:
+  verify:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/bench/pack-0.3.1-combined'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require only the three pinned core patches and this gate
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:RUNNER_TEMP) { throw 'Disposable hosted Windows only.' }
+          git merge-base --is-ancestor $env:PACK_REFERENCE HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected Pack ancestry.' }
+          $core = [ordered]@{
+              'src/parallel.rs' = 'dca4d06772e15d46f17fdc0afa2087509c49ed08'
+              'src/tar_io.rs' = '64cecb0aaac35c08d5f2c5e2a644c13d05d3db82'
+              'tests/archives.rs' = 'f8a51dda438621c0c4493b9076b4bd872d83cd97'
+              'tests/formats.rs' = 'f2461bf224a8f3045aa66f9f97c443251daf23ae'
+          }
+          $allowed = @($core.Keys) + @('.github/workflows/pack-combined-compatibility.yml','scripts/check-combined-compatibility.py')
+          $actual = @(git diff --name-only $env:PACK_REFERENCE HEAD)
+          if ($LASTEXITCODE -ne 0 -or (Compare-Object @($allowed | Sort-Object) @($actual | Sort-Object))) {
+              throw "Unexpected source delta: $($actual -join ', ')"
+          }
+          foreach ($path in $core.Keys) {
+              $blob = (& git rev-parse "HEAD:$path").Trim()
+              if ($LASTEXITCODE -ne 0 -or $blob -cne $core[$path]) { throw "Core blob does not match the reviewed integration: $path" }
+          }
+      - name: Build exact isolated binaries and run byte, cancellation and no-clobber regressions
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('pack-combined-' + [guid]::NewGuid()))).FullName
+          $referenceSource = Join-Path $work 'source-baseline'
+          git worktree add --detach $referenceSource $env:PACK_REFERENCE
+          if ($LASTEXITCODE -ne 0) { throw 'Could not materialize the pinned reference.' }
+          $bins = (New-Item -ItemType Directory -Path 'combined-bins').FullName
+          $evidence = (New-Item -ItemType Directory -Path 'combined-evidence').FullName
+          $ids = [ordered]@{}
+          foreach ($version in @(@{Name='baseline'; Source=$referenceSource},@{Name='combined'; Source=$PWD.Path})) {
+              $target = Join-Path $work "target-$($version.Name)"
+              $manifest = Join-Path $version.Source 'Cargo.toml'
+              $commit = (& git -C $version.Source rev-parse HEAD).Trim()
+              if ($LASTEXITCODE -ne 0) { throw 'Could not identify source checkout.' }
+              cargo build --locked --release --manifest-path $manifest --target-dir $target -p native-pack --bin native-pack
+              if ($LASTEXITCODE -ne 0) { throw "Build failed: $($version.Name)" }
+              $exe = Join-Path $bins "$($version.Name).exe"
+              Copy-Item -LiteralPath (Join-Path $target 'release/native-pack.exe') -Destination $exe
+              $ids[$version.Name] = [ordered]@{commit=$commit; sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash}
+          }
+          $ids | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'build-identities.json') -Encoding UTF8
+          if ($ids.baseline.commit -cne $env:PACK_REFERENCE -or $ids.baseline.commit -ceq $ids.combined.commit -or
+              $ids.baseline.sha256 -ceq $ids.combined.sha256) { throw 'Invalid pair: source reference or executable identity did not differ.' }
+          $candidateTarget = Join-Path $work 'target-combined'
+          $tests = @(& cargo test --locked --release --target-dir $candidateTarget -p native-pack --lib --tests)
+          $testCode = $LASTEXITCODE
+          $tests | Tee-Object -FilePath (Join-Path $evidence 'rust-tests.txt')
+          if ($testCode -ne 0 -or ($tests -join [Environment]::NewLine) -notmatch 'test result: ok\. 4 passed;') {
+              throw 'Combined archive library/compatibility tests failed or did not run.'
+          }
+      - name: Verify the matched formats with official 7-Zip and Python independent readers
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $verifier = Join-Path $env:RUNNER_TEMP ('pack-7zr-26.06-' + [guid]::NewGuid() + '.exe')
+          try {
+              Invoke-WebRequest -Uri 'https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe' -OutFile $verifier -MaximumRetryCount 2 -TimeoutSec 45
+              if ((Get-Item -LiteralPath $verifier).Length -ne 600064 -or
+                  (Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash -ine $env:OFFICIAL_7ZR_SHA256) {
+                  throw 'Official 7-Zip standalone verifier did not match the reviewed binary.'
+              }
+              python scripts/check-combined-compatibility.py --baseline combined-bins/baseline.exe --combined combined-bins/combined.exe --seven $verifier --seven-sha $env:OFFICIAL_7ZR_SHA256 --evidence combined-evidence
+              if ($LASTEXITCODE -ne 0) { throw 'Combined ZIP/7z/TAR compatibility gate failed.' }
+          } finally {
+              if (Test-Path -LiteralPath $verifier -PathType Leaf) { Remove-Item -LiteralPath $verifier }
+          }
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pack-031-combined-windows-evidence
+          path: combined-evidence/
+          retention-days: 7
+          if-no-files-found: warn
