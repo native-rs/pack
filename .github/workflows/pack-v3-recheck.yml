@@ -91,8 +91,20 @@ jobs:
           if ($LASTEXITCODE) { throw 'Could not build the pinned SDK wrapper' }
           $setup = Join-Path $work 'Pack-Preview-Setup-0.3.2-x64.exe'
           $engine = Join-Path $tools 'bin/native-setup.exe'
-          & $engine pack --manifest $manifestFile --payload $stage.FullName --out $setup
-          if ($LASTEXITCODE -or !(Get-Item -LiteralPath $setup).Length) { throw 'Disposable wrapper packing failed' }
+          # The GUI-subsystem executable can return immediately when called with & in pwsh.
+          $packStart = [Diagnostics.ProcessStartInfo]::new($engine)
+          $packStart.UseShellExecute = $false
+          foreach ($part in @('pack','--manifest',$manifestFile,'--payload',$stage.FullName,'--out',$setup)) {
+            $packStart.ArgumentList.Add($part)
+          }
+          $packer = [Diagnostics.Process]::Start($packStart)
+          try {
+            if (!$packer.WaitForExit(120000)) { $packer.Kill(); throw 'Disposable wrapper packing timed out' }
+            if ($packer.ExitCode -ne 0) { throw "Disposable wrapper packing exited $($packer.ExitCode)" }
+          } finally { $packer.Dispose() }
+          if (!(Test-Path -LiteralPath $setup -PathType Leaf) -or !(Get-Item -LiteralPath $setup).Length) {
+            throw 'The awaited wrapper packer produced no installer'
+          }
           $evidence = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'pack-v3-recheck-evidence')
           [ordered]@{
             pilot_head=$env:PILOT_HEAD; pilot_run=$env:PILOT_RUN; payload_artifact=$env:ARTIFACT_ID
