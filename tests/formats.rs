@@ -261,3 +261,74 @@ fn solid_blocks_keep_directories_empty_files_and_cancellation() -> io::Result<()
     assert!(!cancelled.exists());
     Ok(())
 }
+
+#[test]
+fn plain_tar_keeps_header_alignment_and_checks_the_end_marker() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input");
+    fs::create_dir(&input)?;
+    for (index, size) in [0, 511, 512, 513, 15, 32 * 1024 + 129]
+        .into_iter()
+        .cycle()
+        .take(54)
+        .enumerate()
+    {
+        fs::write(
+            input.join(format!("файл-{index:02}.bin")),
+            vec![index as u8; size],
+        )?;
+    }
+    let archive = dir.path().join("out.tar");
+    let stats = create(std::slice::from_ref(&input), &archive, || false, |_| {})?;
+    let output = dir.path().join("unpacked");
+    let extracted = extract(&archive, &output, || false, |_| {})?;
+    assert_eq!(stats, extracted);
+    assert_eq!(extracted.files, 54);
+    for entry in fs::read_dir(input)? {
+        let entry = entry?;
+        assert_eq!(
+            fs::read(entry.path())?,
+            fs::read(output.join("input").join(entry.file_name()))?
+        );
+    }
+
+    // Occupied destinations still fail, without changing completed files.
+    assert_eq!(
+        extract(&archive, &output, || false, |_| {})
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        fs::read(output.join("input").join("файл-01.bin"))?,
+        [1; 511]
+    );
+
+    // The empty first file was already complete when the second file was cancelled.
+    let partial = dir.path().join("partial");
+    let stop = Cell::new(false);
+    let error = extract(
+        &archive,
+        &partial,
+        || stop.get(),
+        |event| {
+            if event.files == 1 && event.bytes > 0 {
+                stop.set(true);
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Interrupted);
+    assert_eq!(fs::read(partial.join("input").join("файл-00.bin"))?, []);
+    assert_eq!(fs::read_dir(partial.join("input"))?.count(), 1);
+
+    // Reject nonzero bytes beyond the TAR ending before creating any destination.
+    let mut invalid = fs::read(&archive)?;
+    invalid.extend([0xA5; 512]);
+    fs::write(&archive, invalid)?;
+    let refused = dir.path().join("refused");
+    let error = extract(&archive, &refused, || false, |_| {}).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(!refused.exists());
+    Ok(())
+}

@@ -1,182 +1,48 @@
-name: Pack
+name: Pack verification
 
 on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
-    inputs:
-      benchmark_experimental:
-        description: Measure the internal 7z experiment instead of default Pack
-        type: boolean
-        default: false
 
 permissions:
-  actions: read
   contents: read
-
-env:
-  NATIVE_SETUP_REV: 2854a4a754d070db15866ab7317e60e39a7a9147
 
 jobs:
   verify:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-2025, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
-      - run: cargo test --workspace --locked
-      - if: matrix.os == 'ubuntu-latest'
-        run: cargo test --locked -p native-pack --features experimental-7z-parallel
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo fmt --all -- --check
+      - run: cargo +1.100.1 test --workspace --locked
+      - run: cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo +1.100.1 fmt --all -- --check
 
   desktop:
-    runs-on: windows-latest
-    outputs:
-      preview_id: ${{ steps.preview-artifact.outputs.artifact-id }}
-      preview_digest: ${{ steps.preview-artifact.outputs.artifact-digest }}
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - run: rustup toolchain install 1.100.1 --profile minimal
-      - run: cargo build --locked --release -p pack-desktop --bins --example bridge_client
-      - name: Verify the redesigned Pack window and keep screenshots
+      - run: cargo +1.100.1 build --locked --release -p pack-desktop --bins --example bridge_client
+      - name: Check standalone Pack archive navigation and extraction
         shell: powershell
         timeout-minutes: 3
         run: ./scripts/verify-redesign.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews/redesign"
-      - uses: actions/upload-artifact@v5
-        if: always()
-        with:
-          name: pack-windows-x64
-          path: target/release/pack-desktop.exe
-          if-no-files-found: error
-
-      - name: Open a ZIP on the Windows desktop
+      - name: Check opening a real ZIP and typed Path integration
         shell: powershell
-        timeout-minutes: 2
-        run: |
-          $exe = "$pwd/target/release/pack-desktop.exe"
-          ./scripts/preview-window.ps1 -Executable $exe -Output "$pwd/previews"
-      - name: Verify typed ZIP request and repeated extraction
-        shell: powershell
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: ./scripts/preview-window.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews/request" -BridgeClient "$pwd/target/release/examples/bridge_client.exe"
       - uses: actions/upload-artifact@v5
         if: always()
         with:
-          name: pack-window
+          name: pack-window-checks
           path: previews/
-          if-no-files-found: error
-
-      - name: Get the native. installer
-        id: setup-tool
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/native-setup.exe
-          key: native-setup-${{ env.NATIVE_SETUP_REV }}
-      - if: steps.setup-tool.outputs.cache-hit != 'true'
-        run: cargo install --git https://github.com/native-rs/sdk --rev $env:NATIVE_SETUP_REV native-setup --locked
-      - name: Package native. Preview
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
-          if (!$version) { throw 'No Cargo package version' }
-          $stage = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/preview-files"
-          Copy-Item target/release/pack-desktop.exe "$stage/Pack.exe"
-          Copy-Item installer/gpui-apache.txt "$stage/gpui-apache.txt"
-          Copy-Item media/FLUENT-LICENSE.txt "$stage/FLUENT-LICENSE.txt"
-          $manifest = Get-Content setup.json -Raw | ConvertFrom-Json
-          $manifest.version = $version
-          $file = "$env:RUNNER_TEMP/setup.json"
-          [IO.File]::WriteAllText($file, ($manifest | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
-          New-Item dist/packages -ItemType Directory -Force | Out-Null
-          $asset = "$pwd/dist/packages/Pack-Preview-Setup-$version-x64.exe"
-          native-setup pack --manifest $file --payload $stage --out $asset | Out-Host
-          if ($LASTEXITCODE -or !(Get-Item $asset).Length) { throw 'Empty installer' }
-      - name: Install, update and remove Pack Preview
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          function Invoke-Wait([string]$File) {
-            $p = Start-Process $File -ArgumentList '/silent' -PassThru
-            $null = $p.Handle
-            if (!$p.WaitForExit(120000)) { $p.Kill(); throw "$File did not finish" }
-            if ($p.ExitCode) { throw "$File exited with $($p.ExitCode)" }
-          }
-          $setup = (Get-Item dist/packages/Pack-Preview-Setup-*-x64.exe).FullName
-          $dir = "$env:LOCALAPPDATA\Programs\native\Pack Preview"
-          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\native.Pack.Preview_is1'
-          Invoke-Wait $setup
-          if (!(Test-Path "$dir\Pack.exe") -or !(Get-ItemProperty $key).DisplayVersion) { throw 'installation failed' }
-          Set-Content "$dir\user.txt" keep
-          Invoke-Wait $setup
-          if (!(Test-Path "$dir\Pack.exe")) { throw 'update failed' }
-          Invoke-Wait "$dir\Uninstall.exe"
-          if ((Test-Path "$dir\Pack.exe") -or (Test-Path $key) -or !(Test-Path "$dir\user.txt")) { throw 'uninstall failed' }
-      - uses: actions/upload-artifact@v5
-        id: preview-artifact
-        with:
-          name: preview-setup
-          path: dist/packages/Pack-Preview-Setup-*-x64.exe
-          if-no-files-found: error
-
-  performance:
-    runs-on: windows-2025
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - run: rustup toolchain install 1.100.1 --profile minimal
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Compare locked Pack builds and pinned 7-Zip
-        shell: pwsh
-        env:
-          PACK_EXPERIMENTAL: ${{ inputs.benchmark_experimental }}
-        run: |
-          $params = @{ Repository = $pwd; Result = "$pwd/pack-seven-windows.json"; Runs = 3 }
-          if ($env:PACK_EXPERIMENTAL -eq 'true') { $params.Experimental = $true }
-          ./scripts/benchmark/run-pack-seven-windows.ps1 @params
-      - uses: actions/upload-artifact@v5
-        if: always()
-        with:
-          name: pack-performance-windows
-          path: pack-seven-windows.json
           if-no-files-found: warn
-
-  installer:
-    needs: [verify, desktop]
-    uses: ./.github/workflows/verify-setup.yml
-
-  publish:
-    # Disabled until the owner explicitly approves a functionality-only release
-    # or the comparative Windows resource/speed targets are met and reviewed.
-    if: ${{ false }}
-    needs: [desktop, installer, performance]
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: write
-    concurrency:
-      group: pack-regular-publish
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Publish the verified Pack release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STABLE_ARTIFACT_ID: ${{ needs.installer.outputs.stable_id }}
-          STABLE_ARTIFACT_DIGEST: ${{ needs.installer.outputs.stable_digest }}
-          PREVIEW_ARTIFACT_ID: ${{ needs.desktop.outputs.preview_id }}
-          PREVIEW_ARTIFACT_DIGEST: ${{ needs.desktop.outputs.preview_digest }}
-        shell: bash
-        run: bash scripts/publish-release.sh

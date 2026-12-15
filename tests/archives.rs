@@ -183,3 +183,79 @@ fn a_large_directory_preserves_long_names_and_extensions() -> std::io::Result<()
     assert_eq!(entries[9999].name, format!("{prefix}9999.csv"));
     Ok(())
 }
+
+#[test]
+fn stored_media_batch_cancels_and_cannot_replace_the_destination() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("media");
+    fs::create_dir(&source)?;
+    for index in 0..96 {
+        fs::write(source.join(format!("{index:04}.png")), [b'P'; 9000])?;
+    }
+    let archive = temp.path().join("out.zip");
+    let cancelled = Cell::new(false);
+    let error = create(
+        std::slice::from_ref(&source),
+        &archive,
+        || cancelled.get(),
+        |event| {
+            if event.files > 0 {
+                cancelled.set(true);
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Interrupted);
+    assert!(!archive.exists());
+    assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+
+    // Another writer may claim the destination while this archive is being created.
+    let occupied = Cell::new(false);
+    let error = create(
+        &[source],
+        &archive,
+        || false,
+        |event| {
+            if event.files > 0 && !occupied.replace(true) {
+                fs::write(&archive, b"existing output").unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&archive)?, b"existing output");
+    assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn damaged_stored_member_never_replaces_completed_files() -> std::io::Result<()> {
+    use std::{
+        fs::File,
+        io::{Seek, SeekFrom, Write},
+    };
+    let temp = tempfile::tempdir()?;
+    let first = temp.path().join("first.jpg");
+    let second = temp.path().join("second.png");
+    fs::write(&first, [0x55; 9000])?;
+    fs::write(&second, [0x11; 300_000])?;
+    let archive = temp.path().join("media.zip");
+    create(&[first, second], &archive, || false, |_| {})?;
+    let mut zip = zip::ZipArchive::new(File::open(&archive)?).unwrap();
+    let at = zip
+        .by_name("second.png")
+        .unwrap()
+        .data_start()
+        .expect("verified stored payload offset");
+    drop(zip);
+    let mut file = fs::OpenOptions::new().write(true).open(&archive)?;
+    file.seek(SeekFrom::Start(at + 250_000))?;
+    file.write_all(&[0x22])?;
+    drop(file);
+    let output = temp.path().join("unpacked");
+    let error = extract(&archive, &output, || false, |_| {}).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(fs::read(output.join("first.jpg"))?, [0x55; 9000]);
+    assert_eq!(fs::read_dir(&output)?.count(), 1);
+    Ok(())
+}

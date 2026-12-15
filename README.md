@@ -7,7 +7,9 @@
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="media/pack-icon-dark.svg"><img src="media/pack-icon-light.svg" width="24" height="24" alt=""></picture> Открой архив и сразу увидишь, что внутри. Собери файлы в один архив для отправки или распакуй полученный архив в соседнюю папку.
 
-**[Скачать Pack 0.3.2 для Windows 11 x64](https://github.com/native-rs/pack/releases/download/v0.3.2/Pack-Setup-0.3.2-x64.exe)** · [SHA-256](https://github.com/native-rs/pack/releases/download/v0.3.2/Pack-Setup-0.3.2-x64.exe.sha256) · [Все выпуски](https://github.com/native-rs/pack/releases) · [Сообщить о проблеме](https://github.com/native-rs/pack/issues/new)
+**[Скачать Pack для Windows 11 x64](https://github.com/native-rs/pack/releases)** · [Сообщить о проблеме](https://github.com/native-rs/pack/issues/new)
+
+Pack можно установить через Hub. Для ручной установки скачай `Pack-Preview-Setup-<версия>-x64.exe` и проверь контрольную сумму в соседнем файле `.sha256`.
 
 ## Pack 0.3.2
 
@@ -21,7 +23,7 @@
 
 ## В составе native.
 
-Pack открывается отдельным окном из меню «Пуск». В Path Preview 0.3.5 поддерживаемые архивы передаются в Pack через SDK, если связь разрешена. Открывать и создавать архивы можно без Path и Hub.
+Pack открывается отдельным окном из меню «Пуск». Из Path поддерживаемые архивы открываются в Pack, если связь между приложениями включена. Открывать и создавать архивы можно без Path и Hub.
 
 Для TAR поддерживаются обычные файлы и папки с именами в UTF-8. Ссылки и специальные файлы не извлекаются. Имена, конфликты путей и доступное место проверяются до записи. Для TAR.GZ просмотр требует чтения сжатого потока до конца. Одиночный поток GZIP без TAR не поддерживается.
 

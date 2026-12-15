@@ -39,7 +39,18 @@ pub(super) fn walk(
         fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
             match &mut self.source {
                 Source::Tar(t) => {
-                    self.count = t.seek(pos)?;
+                    if let io::SeekFrom::Current(delta) = pos {
+                        let next = self
+                            .count
+                            .checked_add_signed(delta)
+                            .ok_or_else(|| invalid("Смещение выходит за границы TAR"))?;
+                        // TAR skips a member and then aligns to a 512-byte block.
+                        // When this fits in the buffer, keep the already-read headers.
+                        t.seek_relative(delta)?;
+                        self.count = next;
+                    } else {
+                        self.count = t.seek(pos)?;
+                    }
                     Ok(self.count)
                 }
                 Source::Gzip(_) => Err(ErrorKind::Unsupported.into()),
