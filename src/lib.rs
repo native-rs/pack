@@ -1,6 +1,9 @@
 //! Archive operations shared by the Pack window and the command-line interface.
 mod containers;
+#[cfg(feature = "experimental-7z-parallel")]
+mod seven_write;
 mod tar_io;
+mod zip_input;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, encoder_options::Lzma2Options};
 mod parallel;
 use std::io::Seek;
@@ -57,6 +60,7 @@ use std::{
 
 use tempfile::NamedTempFile;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, result::ZipError, write::SimpleFileOptions};
+use zip_input::ZipInput;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -76,6 +80,16 @@ pub fn list(archive: &Path) -> io::Result<Vec<Entry>> {
 }
 
 pub fn list_with_cancel(archive: &Path, cancelled: impl Fn() -> bool) -> io::Result<Vec<Entry>> {
+    inspect(archive, cancelled).map(|listing| listing.entries)
+}
+
+/// A ZIP may have readable names even when Pack cannot open its encrypted contents.
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    pub encrypted_zip: bool,
+}
+
+pub fn inspect(archive: &Path, cancelled: impl Fn() -> bool) -> io::Result<Listing> {
     check_cancelled(&cancelled)?;
     if let Some(fmt @ (Format::Seven | Format::Rar)) = Format::from_path(archive) {
         let mut entries = Vec::new();
@@ -83,7 +97,10 @@ pub fn list_with_cancel(archive: &Path, cancelled: impl Fn() -> bool) -> io::Res
             entries.push(e);
             Ok(())
         })?;
-        return Ok(entries);
+        return Ok(Listing {
+            entries,
+            encrypted_zip: false,
+        });
     }
     if let Some(fmt @ (Format::Tar | Format::TarGz)) = Format::from_path(archive) {
         let mut entries = Vec::new();
@@ -96,20 +113,29 @@ pub fn list_with_cancel(archive: &Path, cancelled: impl Fn() -> bool) -> io::Res
                 Ok(())
             },
         )?;
-        return Ok(entries);
+        return Ok(Listing {
+            entries,
+            encrypted_zip: false,
+        });
     }
     let mut zip = open(archive)?;
-    (0..zip.len())
+    let mut encrypted_zip = false;
+    let entries = (0..zip.len())
         .map(|index| {
             check_cancelled(&cancelled)?;
             let item = zip.by_index_raw(index).map_err(zip_error)?;
+            encrypted_zip |= item.encrypted();
             Ok(Entry {
                 name: item.name().map_err(zip_error)?.into_owned(),
                 size: item.size(),
                 is_dir: item.is_dir(),
             })
         })
-        .collect()
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(Listing {
+        entries,
+        encrypted_zip,
+    })
 }
 
 /// Extract into a new directory. Each file becomes visible after it is completely
@@ -123,11 +149,29 @@ pub fn extract(
     unpack(archive, destination, false, cancelled, progress, free_space).map(|(stats, _)| stats)
 }
 
+/// Phase events for presenters that need the current archive's real size and the actual
+/// output folder, even when cancellation or an error interrupts the transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractStage {
+    Prepared { bytes: u64, files: u64 },
+    Destination(PathBuf),
+}
+
 /// The desktop command may select a new sibling. Explicit CLI paths always stay exact.
 pub fn extract_beside(
     archive: &Path,
     cancelled: impl Fn() -> bool,
     progress: impl FnMut(Progress),
+) -> io::Result<(Progress, PathBuf)> {
+    extract_beside_observed(archive, cancelled, progress, |_| {})
+}
+
+/// Observe preparation and the actual folder without changing no-clobber semantics.
+pub fn extract_beside_observed(
+    archive: &Path,
+    cancelled: impl Fn() -> bool,
+    progress: impl FnMut(Progress),
+    stage: impl FnMut(ExtractStage),
 ) -> io::Result<(Progress, PathBuf)> {
     let base = if Format::from_path(archive) == Some(Format::TarGz)
         && archive
@@ -141,13 +185,14 @@ pub fn extract_beside(
     let stem = base
         .file_stem()
         .ok_or_else(|| invalid("У архива нет имени"))?;
-    unpack(
+    unpack_observed(
         archive,
         &archive.with_file_name(stem),
         true,
         cancelled,
         progress,
         free_space,
+        stage,
     )
 }
 
@@ -156,8 +201,28 @@ fn unpack(
     destination: &Path,
     allow_suffix: bool,
     cancelled: impl Fn() -> bool,
+    progress: impl FnMut(Progress),
+    available: impl FnOnce(&Path) -> Option<u64>,
+) -> io::Result<(Progress, PathBuf)> {
+    unpack_observed(
+        archive,
+        destination,
+        allow_suffix,
+        cancelled,
+        progress,
+        available,
+        |_| {},
+    )
+}
+
+fn unpack_observed(
+    archive: &Path,
+    destination: &Path,
+    allow_suffix: bool,
+    cancelled: impl Fn() -> bool,
     mut progress: impl FnMut(Progress),
     available: impl FnOnce(&Path) -> Option<u64>,
+    mut stage: impl FnMut(ExtractStage),
 ) -> io::Result<(Progress, PathBuf)> {
     check_cancelled(&cancelled)?;
     let mut input = File::open(archive)?;
@@ -202,6 +267,12 @@ fn unpack(
             for index in 0..zip.len() {
                 check_cancelled(&cancelled)?;
                 let item = zip.by_index_raw(index).map_err(zip_error)?;
+                if item.encrypted() {
+                    return Err(io::Error::new(
+                        ErrorKind::Unsupported,
+                        "Архив ZIP защищён паролем. Pack пока не поддерживает распаковку таких архивов.",
+                    ));
+                }
                 if item
                     .unix_mode()
                     .is_some_and(|mode| mode & 0o170000 == 0o120000)
@@ -234,7 +305,12 @@ fn unpack(
             "Недостаточно места для распаковки. Освободи место на диске",
         ));
     }
+    stage(ExtractStage::Prepared {
+        bytes: required,
+        files: paths.iter().filter(|(_, dir, _)| !dir).count() as u64,
+    });
     let destination = reserve_folder(destination, allow_suffix, &cancelled)?;
+    stage(ExtractStage::Destination(destination.clone()));
     let mut current = Progress::default();
     let mut buffer = vec![0; 128 * 1024];
     let mut paths = paths.into_iter();
@@ -483,15 +559,34 @@ pub fn create(
                         transfer(&mut input, zip, &mut buffer, &cancelled, &mut report)?;
                     }
                     Output::Seven(seven) => {
+                        let length = metadata.len();
+                        let file = File::open(source)?;
+                        #[cfg(feature = "experimental-7z-parallel")]
+                        let (file, options) = {
+                            let mut file = file;
+                            let options =
+                                seven_write::options(&mut file, length, workers, &cancelled)?;
+                            (file, options)
+                        };
+                        #[cfg(not(feature = "experimental-7z-parallel"))]
+                        let options: Option<Lzma2Options> = None;
+                        let parallel = options.is_some();
+                        if let Some(options) = options {
+                            seven.set_content_methods(vec![options.into()]);
+                        }
                         let reader = tar_io::Meter {
-                            input: File::open(source)?.take(metadata.len()),
+                            input: file.take(length),
                             cancelled: &cancelled,
                             progress: &mut report,
                         };
                         let result = seven
-                            .push_archive_entry(ArchiveEntry::new_file(&entry_name), Some(reader));
+                            .push_archive_entry(ArchiveEntry::new_file(&entry_name), Some(reader))
+                            .map(|entry| entry.size());
+                        if parallel {
+                            seven.set_content_methods(vec![Lzma2Options::from_level(1).into()]);
+                        }
                         check_cancelled(&cancelled)?;
-                        if result.map_err(io::Error::other)?.size() != metadata.len() {
+                        if result.map_err(io::Error::other)? != length {
                             return Err(invalid("Исходный файл изменился"));
                         }
                     }
@@ -531,8 +626,8 @@ pub fn create(
     Ok(current)
 }
 
-fn open(path: &Path) -> io::Result<ZipArchive<File>> {
-    ZipArchive::new(File::open(path)?).map_err(zip_error)
+fn open(path: &Path) -> io::Result<ZipArchive<ZipInput<File>>> {
+    ZipArchive::new(ZipInput::new(File::open(path)?)?).map_err(zip_error)
 }
 
 fn transfer(
