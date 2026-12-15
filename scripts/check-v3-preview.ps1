@@ -46,7 +46,6 @@ $links = @(
 $sdkLink = Join-Path $sdkPrograms "native.\$($f.Name) Preview.lnk"
 $sdkLog = Join-Path $env:LOCALAPPDATA "native\setup\native.$repo.log"
 $script:installProofNumber = 0
-$shell = New-Object -ComObject WScript.Shell
 if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $other) -or
     @(@($links + $sdkLink) | Where-Object { Test-Path -LiteralPath $_ }).Count) {
     throw 'Expected no Preview or Inno install; this pilot never converts or replaces the Inno profile.'
@@ -97,8 +96,8 @@ function Assert-Install([string]$Version, [string]$ExpectedBinary = '') {
         }
         if ($row.final_link) {
             try {
-                # Read only; CreateShortcut is never saved and is only called on an existing .lnk.
-                $row.target = [string]$shell.CreateShortcut($probe).TargetPath
+                # Load the existing shortcut read-only via the Unicode ShellLink interface.
+                $row.target = [V3Preview]::ReadRawShortcutTarget($probe)
                 $row.target_final = [V3Preview]::FinalFile($row.target)
             } catch { $row.error = $_.Exception.Message }
         }
@@ -122,7 +121,7 @@ function Assert-Install([string]$Version, [string]$ExpectedBinary = '') {
         throw "$Version did not create exactly one existing Pack Start shortcut in the real Windows Programs folder; see $proof."
     }
     $onlyLink = @($realLinks.Values)[0]
-    if (!$onlyLink.target_final -or $onlyLink.target_final -ne $expectedPath) {
+    if (![string]::Equals($onlyLink.target_final, $expectedPath, [StringComparison]::OrdinalIgnoreCase)) {
         throw "$Version Start shortcut is unreadable or has the wrong target; see $proof."
     }
     if ($ExpectedBinary -and (Get-FileHash -LiteralPath $exe).Hash -ne $ExpectedBinary) {
@@ -130,6 +129,7 @@ function Assert-Install([string]$Version, [string]$ExpectedBinary = '') {
     }
     Assert-Footer $remove
     $script:lastVerifiedMarker = $diag.marker_target
+    $script:lastVerifiedShortcut = $onlyLink.path
 }
 function Remove-App([string]$Alias) {
     Invoke-Setup $remove @($Alias)
@@ -179,6 +179,38 @@ public static class V3Preview {
           catch (UnauthorizedAccessException) { return null; }
           catch (ArgumentException) { return null; }
     }
+    // IShellLinkW::GetPath is the first method after IUnknown in this interface.
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLinkW {
+        [PreserveSig] int GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path,
+            int capacity, IntPtr findData, uint flags);
+    }
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    class ShellLink { }
+    public static string ReadRawShortcutTarget(string file) {
+        const int STGM_READ = 0;
+        const uint SLGP_RAWPATH = 4;
+        object link = new ShellLink();
+        try {
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Load(file, STGM_READ);
+            var path = new StringBuilder(260); // GetPath documents MAX_PATH, not a byte count.
+            int result = ((IShellLinkW)link).GetPath(path, path.Capacity, IntPtr.Zero, SLGP_RAWPATH);
+            if (result < 0) Marshal.ThrowExceptionForHR(result);
+            if (result != 0 || path.Length == 0)
+                throw new InvalidDataException("Shortcut contains no raw filesystem target.");
+            return path.ToString();
+        } finally { Marshal.ReleaseComObject(link); }
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags,
+        StringBuilder path, ref uint length);
+    public static string ProcessImage(SafeProcessHandle process) {
+        var path = new StringBuilder(32768);
+        uint length = (uint)path.Capacity;
+        if (!QueryFullProcessImageNameW(process, 0, path, ref length))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return path.ToString();
+    }
     public static IntPtr Message(IntPtr hwnd, int id, uint msg, IntPtr wp, IntPtr lp) {
         IntPtr result, child = GetDlgItem(hwnd, id);
         if (child == IntPtr.Zero || !IsWindowVisible(child) ||
@@ -216,6 +248,58 @@ function Capture([IntPtr]$Hwnd, [string]$Image) {
         $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
         $bitmap.Save((Join-Path $evidence "$Image.png"), [Drawing.Imaging.ImageFormat]::Png)
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
+}
+
+# Exercise the exact Programs shortcut, not a second direct invocation of its target.
+# Only a process returned by this invocation and proven to be the owned image can be stopped.
+function Assert-ShortcutLaunch {
+    $link = $script:lastVerifiedShortcut
+    $expectedImage = [V3Preview]::FinalFile($exe)
+    $diag = [ordered]@{
+        link = $link; expected_image = $expectedImage; image = $null; image_final = $null
+        process_id = $null; title = $null; owned_image = $false; window_ready = $false; stopped = $false
+    }
+    $p = $null
+    try {
+        if ($link -notin $links -or !$expectedImage) { throw 'No verified Programs shortcut to open.' }
+        $targetNow = [V3Preview]::FinalFile([V3Preview]::ReadRawShortcutTarget($link))
+        if (![string]::Equals($targetNow, $expectedImage, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The verified Programs shortcut changed before launch.'
+        }
+        $start = [Diagnostics.ProcessStartInfo]::new($link)
+        $start.UseShellExecute = $true
+        $start.Verb = 'open'
+        $p = [Diagnostics.Process]::Start($start)
+        if (!$p) { throw 'Opening the Programs shortcut returned no new process.' }
+        $diag.process_id = $p.Id
+        $diag.image = [V3Preview]::ProcessImage($p.SafeHandle)
+        $diag.image_final = [V3Preview]::FinalFile($diag.image)
+        $diag.owned_image = [string]::Equals($diag.image_final, $expectedImage, [StringComparison]::OrdinalIgnoreCase)
+        if (!$diag.owned_image) { throw "Programs shortcut started the wrong process image: $($diag.image)" }
+        $hwnd = Wait-Window $p
+        $diag.title = $p.MainWindowTitle
+        $diag.window_ready = $true
+        if ($repo -ceq 'run') {
+            if ($diag.title -cne 'native. / Run') { throw 'Installed Run did not open its standalone window.' }
+            Capture $hwnd '02-installed-run'
+        }
+    } catch {
+        $diag.error = $_.Exception.Message
+        throw
+    } finally {
+        try {
+            if ($p -and $diag.owned_image) {
+                if (!$p.HasExited -and !($p.CloseMainWindow() -and $p.WaitForExit(6000))) {
+                    $p.Kill()
+                    if (!$p.WaitForExit(6000)) { throw 'Owned shortcut process did not exit.' }
+                }
+                $diag.stopped = $true
+            }
+        } finally {
+            if ($p) { $p.Dispose() }
+            $diag | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence '02-programs-shortcut-launch.json') -Encoding utf8NoBOM
+        }
+    }
 }
 
 # Check the actual V3 upgrade wizard from the same package Hub would use, then
@@ -268,23 +352,13 @@ try {
     Invoke-Setup $Setup @('/silent','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',
                          '/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS','/S')
     Assert-Install $f.New $expected
+    Assert-ShortcutLaunch
     Assert-Profile
     if ($repo -ceq 'pack') {
         # The existing standalone smoke opens and extracts an actual ZIP from the installed binary,
         # verifying file hashes; no Path, Hub or Bridge is required.
         powershell.exe -NoProfile -File "$PSScriptRoot/preview-window.ps1" -Executable $exe -Output (Join-Path $evidence 'installed')
         if ($LASTEXITCODE) { throw 'Installed Pack ZIP extraction failed.' }
-    } else {
-        $p = Start-Process -FilePath $exe -PassThru
-        try {
-            $null = $p.Handle
-            $hwnd = Wait-Window $p
-            if ($p.MainWindowTitle -cne 'native. / Run') { throw 'Installed Run did not open its standalone window.' }
-            Capture $hwnd '02-installed-run'
-        } finally {
-            if (!$p.HasExited -and !($p.CloseMainWindow() -and $p.WaitForExit(6000))) { $p.Kill() }
-            $p.Dispose()
-        }
     }
     Remove-App '/silent'
     Assert-Profile
