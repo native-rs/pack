@@ -1,0 +1,99 @@
+name: QA only - Pack 0.3.2 renamed local installer
+
+on:
+  push:
+    branches: [qa/pack-v032-rename]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-pack-v032-rename
+  cancel-in-progress: false
+
+env:
+  REVIEWED_HARNESS: 9582e75789315a905e874404091ba4a136557e2e
+  SDK_REV: 464e45acd02f2d439414db23b2709c9f49af5260
+  CURRENT_SHA256: e04de2a32be7d714ed7dca974d6b81cbbf81728db570108d6be4ecc074a0a5a7
+  CARGO_TERM_COLOR: never
+
+jobs:
+  renamed-bytes:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/qa/pack-v032-rename'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require only the test overlay and a disposable runner
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or !$env:RUNNER_TEMP -or $PSVersionTable.PSVersion -lt [version]'7.4' -or
+              $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -cne 'native-rs/pack' -or
+              $env:GITHUB_REF -cne 'refs/heads/qa/pack-v032-rename' -or $env:GITHUB_EVENT_NAME -cne 'push') {
+              throw 'Wrong runner or event for this QA-only rehearsal.'
+          }
+          git merge-base --is-ancestor $env:REVIEWED_HARNESS HEAD
+          if ($LASTEXITCODE) { throw 'Wrong verified base.' }
+          $paths = @(git diff --name-only $env:REVIEWED_HARNESS HEAD | Sort-Object)
+          if ($LASTEXITCODE) { throw 'Cannot audit the test-only diff.' }
+          $expected = @('.github/workflows/qa-pack-v032-rename.yml', 'scripts/check-v3-rc-pack.ps1',
+                        'scripts/qa-pack-032-verify-payload.rs') | Sort-Object
+          if (Compare-Object $expected $paths -CaseSensitive) { throw 'Unexpected changes in test overlay.' }
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: native-rs/sdk
+          ref: ${{ env.SDK_REV }}
+          path: sdk-pinned
+          persist-credentials: false
+      - name: Rehearse exact published Pack 0.3.1 to 0.3.2 with a different local basename
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = (Resolve-Path sdk-pinned).Path
+          $head = (& git -C $sdk rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -or $head -cne $env:SDK_REV) { throw 'Wrong SDK source.' }
+          $work = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('Pack-rename-' + [guid]::NewGuid()))).FullName
+          $evidence = (New-Item -ItemType Directory -Path 'pack-rename-evidence').FullName
+          $name = 'Pack-Preview-Setup-0.3.2-x64.exe'
+          $download = Join-Path $work $name
+          $candidate = Join-Path $work 'PackInstaller.exe'
+          function Assert-Official([string]$path) {
+              if ((Get-Item -LiteralPath $path).Length -ne 6417381 -or
+                  (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:CURRENT_SHA256) {
+                  throw 'Wrong Pack 0.3.2 public asset.'
+              }
+          }
+          Invoke-WebRequest -Uri "https://github.com/native-rs/pack/releases/download/v0.3.2/$name" -OutFile $download -MaximumRetryCount 2 -TimeoutSec 120
+          Assert-Official $download
+          Copy-Item -LiteralPath $download -Destination $candidate
+          Assert-Official $candidate
+          $examples = (New-Item -Force -ItemType Directory -Path "$sdk/crates/native-setup/examples").FullName
+          $example = Join-Path $examples 'hub_pack_renamed_fixture.rs'
+          if (Test-Path -LiteralPath $example) { throw 'Fixture helper already exists in pinned SDK.' }
+          Copy-Item -LiteralPath 'scripts/qa-pack-032-verify-payload.rs' -Destination $example
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { throw 'Cannot install pinned Rust toolchain for the offline parser.' }
+          $payload = Join-Path $work 'payload'
+          $target = Join-Path $work 'parser-target'
+          Push-Location $sdk
+          try {
+              cargo +1.100.1 run --locked --target-dir $target -p native-setup --example hub_pack_renamed_fixture -- $candidate $payload |
+                  Tee-Object -FilePath (Join-Path $evidence '00-package-payload.txt')
+              if ($LASTEXITCODE) { throw 'Pinned SDK refused the release asset.' }
+          } finally { Pop-Location }
+          Assert-Official $candidate
+          ./scripts/check-v3-rc-pack.ps1 -Setup $candidate -Binary (Join-Path $payload 'Pack.exe') -Evidence $evidence -RehearseRenamedPublicAsset
+          Assert-Official $candidate
+          if (Test-Path -LiteralPath "$candidate.sha256") { throw 'Never create a release sidecar for the QA alias.' }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: pack-v032-renamed-qa-evidence
+          path: pack-rename-evidence/
+          if-no-files-found: warn
+          retention-days: 7

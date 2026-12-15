@@ -1,21 +1,37 @@
 param([Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Binary,
-      [Parameter(Mandatory)][string]$Evidence)
+      [Parameter(Mandatory)][string]$Evidence, [switch]$RehearseRenamedPublicAsset)
 
 $ErrorActionPreference = 'Stop'
-$testRefs = @('refs/heads/qa/pack-0.3.2-v3-rc','refs/heads/release-build/pack-v0.3.2')
+$renameRef = 'refs/heads/qa/pack-v032-rename'
+$testRefs = @($renameRef,'refs/heads/qa/pack-0.3.2-v3-rc','refs/heads/release-build/pack-v0.3.2')
 if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:GITHUB_REPOSITORY -cne 'native-rs/pack' -or
     $env:GITHUB_REF -cnotin $testRefs -or $env:GITHUB_EVENT_NAME -cne 'push' -or
     $PSVersionTable.PSVersion -lt [version]'7.4') {
     throw 'Only the disposable hosted Windows Pack 0.3.2 verification jobs can use this script.'
 }
+if ($RehearseRenamedPublicAsset.IsPresent -ne ($env:GITHUB_REF -ceq $renameRef) -or
+    ($RehearseRenamedPublicAsset -and !$env:RUNNER_TEMP)) {
+    throw 'The renamed published asset rehearsal is reserved for its disposable Windows job.'
+}
+
 $repo = 'pack'
 $f = @{ Name = 'Pack'; Old = '0.3.1'; New = '0.3.2'; Bytes = 17869107
         Hash = '02b8957660097fd72ac899449e30214612772496874e84cb2ff43652ffc79a81' }
 $Setup = (Resolve-Path -LiteralPath $Setup).Path
 $Binary = (Resolve-Path -LiteralPath $Binary).Path
-$candidate = "$($f.Name)-Preview-Setup-$($f.New)-x64.exe"
-if ([IO.Path]::GetFileName($Setup) -cne $candidate) { throw 'Incorrect Preview asset name for Hub.' }
+$candidate = if ($RehearseRenamedPublicAsset) { 'PackInstaller.exe' } else { "$($f.Name)-Preview-Setup-$($f.New)-x64.exe" }
+if ([IO.Path]::GetFileName($Setup) -cne $candidate) { throw 'Incorrect name for this installer test mode.' }
+function Assert-RenamedPublicAsset {
+    if (!$RehearseRenamedPublicAsset) { return }
+    $item = Get-Item -LiteralPath $Setup
+    if ($item.Length -ne 6417381 -or $item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+        (Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+        'e04de2a32be7d714ed7dca974d6b81cbbf81728db570108d6be4ecc074a0a5a7') {
+        throw 'Renamed copy does not match the pinned official Pack 0.3.2 bytes.'
+    }
+}
+Assert-RenamedPublicAsset
 
 $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ("$repo-v3-" + [guid]::NewGuid()))
 $evidence = (New-Item -ItemType Directory -Force -Path $Evidence).FullName
@@ -48,6 +64,7 @@ if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $other) -or
 }
 
 function Invoke-Setup([string]$File, [string[]]$Switches) {
+    if ($File -eq $Setup) { Assert-RenamedPublicAsset }
     $p = Start-Process -FilePath $File -ArgumentList $Switches -PassThru
     try {
         $null = $p.Handle
@@ -298,6 +315,7 @@ function Assert-ShortcutLaunch {
 # Check the actual V3 upgrade wizard from the same package Hub would use, then
 # cancel and prove the currently installed package was untouched.
 function Test-Wizard {
+    Assert-RenamedPublicAsset
     $p = Start-Process -FilePath $Setup -PassThru
     try {
         $null = $p.Handle
@@ -325,7 +343,16 @@ if ((Get-Item -LiteralPath $previous).Length -ne $f.Bytes -or
 Assert-Footer $previous
 Assert-Footer $Setup
 $digest = (Get-FileHash -LiteralPath $Setup).Hash.ToLowerInvariant()
-Set-Content -LiteralPath "$Setup.sha256" -Value "$digest  $candidate" -Encoding ascii
+if ($RehearseRenamedPublicAsset) {
+    [ordered]@{
+        local_file = $candidate; remote_asset_id = 886559727; release_id = 483703771
+        published_name = 'Pack-Preview-Setup-0.3.2-x64.exe'; sha256 = $digest
+        previous_name = $previousName; previous_sha256 = $f.Hash; previous_bytes = $f.Bytes
+        test_scope = 'Direct setup handoff only; no live Hub feed or signing changes'
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence '00-public-asset-identity.json') -Encoding utf8NoBOM
+} else {
+    Set-Content -LiteralPath "$Setup.sha256" -Value "$digest  $candidate" -Encoding ascii
+}
 $expected = (Get-FileHash -LiteralPath $Binary).Hash
 
 try {
@@ -357,6 +384,7 @@ try {
     Assert-Install $f.New $expected
     Remove-App '/S'
     Assert-Profile
+    Assert-RenamedPublicAsset
     Write-Host "$($f.Name) $($f.Old) -> $($f.New) Preview: preserved appearance choice, profile, data, ARP, shortcut and custom location. Installed operation and removal passed."
 } finally {
     $receipt = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
