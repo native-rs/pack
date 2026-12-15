@@ -1,0 +1,12 @@
+{
+  "artifact_id": 16917130394,
+  "artifact_sha256": "ff3b32e2394198711ae0335fe05cb2366b915a3c9981f0862f8fc2cbc124267d",
+  "evidence_id": 16915104560,
+  "evidence_sha256": "015f75aaefe9dfa65297bde809ebe273217f0fac0578c51b0d14bbc68f058fb4",
+  "run_attempt": 1,
+  "setup_size": 6417381,
+  "setup_sha256": "e04de2a32be7d714ed7dca974d6b81cbbf81728db570108d6be4ecc074a0a5a7",
+  "sidecar_sha256": "8c3b9de9337d07c1d824d505f2020c4575c4defaf3158b596396573dda8493bb",
+  "pack_exe_sha256": "326f5448bb880c2448d0ca33686b4a1f2683e677fddefc1827eb71ec508776a8",
+  "draft_release_id": 0
+}
