@@ -3,6 +3,7 @@ mod containers;
 #[cfg(feature = "experimental-7z-parallel")]
 mod seven_write;
 mod tar_io;
+mod zip_input;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, encoder_options::Lzma2Options};
 mod parallel;
 use std::io::Seek;
@@ -59,6 +60,7 @@ use std::{
 
 use tempfile::NamedTempFile;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, result::ZipError, write::SimpleFileOptions};
+use zip_input::ZipInput;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -624,8 +626,8 @@ pub fn create(
     Ok(current)
 }
 
-fn open(path: &Path) -> io::Result<ZipArchive<File>> {
-    ZipArchive::new(File::open(path)?).map_err(zip_error)
+fn open(path: &Path) -> io::Result<ZipArchive<ZipInput<File>>> {
+    ZipArchive::new(ZipInput::new(File::open(path)?)?).map_err(zip_error)
 }
 
 fn transfer(

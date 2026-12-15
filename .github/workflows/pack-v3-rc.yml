@@ -1,0 +1,189 @@
+name: Pack 0.3.2 RC – verify only, do not release
+on:
+  push:
+    branches: [qa/pack-0.3.2-v3-rc]
+
+permissions:
+  contents: read
+
+env:
+  APPROVED_UI: 4eb0561278eed229d11baac4b7ba7ae0ff4d8b3a
+  NATIVE_SETUP_REV: 464e45acd02f2d439414db23b2709c9f49af5260
+  OFFICIAL_7ZR_SHA256: e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc
+  CARGO_TERM_COLOR: never
+
+jobs:
+  verify:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/qa/pack-0.3.2-v3-rc'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require only the approved UI, exact optimized sources, and RC validation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $PSVersionTable.PSVersion -lt [version]'7.4' -or
+              $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:RUNNER_TEMP) { throw 'Disposable hosted Windows with PowerShell 7.4+ only.' }
+          git merge-base --is-ancestor $env:APPROVED_UI HEAD
+          if ($LASTEXITCODE) { throw 'Wrong ancestry for the approved UI.' }
+          $src = [ordered]@{
+              'src/lib.rs' = '3333fa91346b9655e1b444f54df81ff970840c77'
+              'src/main.rs' = 'e6ea2414673bb5a681c9f6266c87c63922313ec0'
+              'src/parallel.rs' = 'dca4d06772e15d46f17fdc0afa2087509c49ed08'
+              'src/tar_io.rs' = '64cecb0aaac35c08d5f2c5e2a644c13d05d3db82'
+              'src/zip_input.rs' = 'ac5c36dc43410fed17fad7aa4dafc7fe192b109e'
+              'tests/archives.rs' = 'f8a51dda438621c0c4493b9076b4bd872d83cd97'
+              'tests/formats.rs' = 'f2461bf224a8f3045aa66f9f97c443251daf23ae'
+          }
+          $allowed = @($src.Keys) + @('.github/workflows/pack-v3-rc.yml','scripts/check-v3-rc-pack.ps1','scripts/check-combined-compatibility.py')
+          $actual = @(git diff --name-only $env:APPROVED_UI HEAD)
+          if ($LASTEXITCODE -ne 0 -or (Compare-Object @($allowed | Sort-Object) @($actual | Sort-Object))) {
+              throw "Unexpected source delta: $($actual -join ', ')"
+          }
+          foreach ($path in $src.Keys) {
+              $blob = (& git rev-parse "HEAD:$path").Trim()
+              if ($LASTEXITCODE -ne 0 -or $blob -cne $src[$path]) { throw "Unexpected optimized source: $path" }
+          }
+      - name: Build exact isolated Pack binaries and run archive regression tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v3-rc-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $null = New-Item -ItemType Directory -Path $work
+          $evidence = (New-Item -ItemType Directory -Path 'rc-evidence').FullName
+          $ref = Join-Path $work 'ref'
+          git worktree add --detach $ref $env:APPROVED_UI
+          if ($LASTEXITCODE) { throw 'Could not materialize the approved UI reference.' }
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          if ($LASTEXITCODE) { throw 'Could not install pinned Rust toolchain.' }
+          $ids = [ordered]@{}
+          foreach ($item in @(@{Name='baseline'; Source=$ref}, @{Name='candidate'; Source=$PWD.Path})) {
+              $target = Join-Path $work "target-$($item.Name)"
+              $manifest = Join-Path $item.Source 'Cargo.toml'
+              $sha = (& git -C $item.Source rev-parse HEAD).Trim()
+              if ($LASTEXITCODE) { throw 'Could not identify source checkout.' }
+              cargo +1.100.1 build --locked --release --manifest-path $manifest --target-dir $target -p native-pack --bin native-pack
+              if ($LASTEXITCODE) { throw "CLI build failed: $($item.Name)" }
+              $exe = Join-Path $target 'release/native-pack.exe'
+              $ids[$item.Name] = [ordered]@{commit=$sha; sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash}
+          }
+          $ids | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'cli-build-identities.json') -Encoding utf8NoBOM
+          if ($ids.baseline.commit -cne $env:APPROVED_UI -or $ids.baseline.commit -ceq $ids.candidate.commit -or
+              $ids.baseline.sha256 -ceq $ids.candidate.sha256) { throw 'Invalid pair: source reference or executable identity did not differ.' }
+          cargo +1.100.1 fmt --all -- --check
+          if ($LASTEXITCODE) { throw 'Cargo formatting failed.' }
+          $target = Join-Path $work 'target-candidate'
+          $rustLog = Join-Path $evidence 'archive-tests.txt'
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($suite in @(
+              @{Options=@('--lib'); Name='library'; Count=7},
+              @{Options=@('--bin','native-pack'); Name='cli'; Count=3},
+              @{Options=@('--test','archives'); Name='archives'; Count=10},
+              @{Options=@('--test','desktop_semantics'); Name='desktop_semantics'; Count=2},
+              @{Options=@('--test','formats'); Name='formats'; Count=10}
+          )) {
+              "=== $($suite.Name) ($($suite.Count) expected) ===" | Tee-Object -FilePath $rustLog -Append
+              $options = $suite.Options
+              $lines = @(& cargo +1.100.1 test --color never --locked --release --target-dir $target -p native-pack @options -- --color never 2>&1)
+              $code = $LASTEXITCODE
+              $lines | ForEach-Object { "$_" } | Tee-Object -FilePath $rustLog -Append
+              $result = @($lines | Where-Object { "$_" -match '^test result:' })
+              $expected = "^test result: ok\. $($suite.Count) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+              if ($code -ne 0 -or $result.Count -ne 1 -or "$($result[0])" -notmatch $expected) {
+                  throw "$($suite.Name) did not pass in full (exit: $code, summary: $($result -join ' | '))."
+              }
+          }
+      - name: Verify five matched ZIP, 7z, TAR variants via independent readers
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v3-rc-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $seven = Join-Path $work 'official-7zr-26.06.exe'
+          Invoke-WebRequest -Uri 'https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe' -OutFile $seven -MaximumRetryCount 2 -TimeoutSec 45
+          if ((Get-Item -LiteralPath $seven).Length -ne 600064 -or
+              (Get-FileHash -LiteralPath $seven -Algorithm SHA256).Hash -ine $env:OFFICIAL_7ZR_SHA256) {
+              throw 'Official 7-Zip verifier does not match the reviewed bytes.'
+          }
+          python scripts/check-combined-compatibility.py --baseline "$work/target-baseline/release/native-pack.exe" --combined "$work/target-candidate/release/native-pack.exe" --seven $seven --seven-sha $env:OFFICIAL_7ZR_SHA256 --evidence rc-evidence
+          if ($LASTEXITCODE) { throw 'Independent compatibility gate failed.' }
+      - name: Build and verify the actual standalone Rust desktop redesign
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v3-rc-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $target = Join-Path $work 'target-candidate'
+          cargo +1.100.1 build --locked --release --target-dir $target -p pack-desktop --bins --example bridge_client
+          if ($LASTEXITCODE) { throw 'Rust desktop build failed.' }
+          $exe = Join-Path $target 'release/pack-desktop.exe'
+          powershell.exe -NoProfile -File ./scripts/verify-redesign.ps1 -Executable $exe -Output "$pwd/rc-evidence/redesign"
+          if ($LASTEXITCODE) { throw 'Windows desktop redesign checks failed.' }
+          powershell.exe -NoProfile -File ./scripts/preview-window.ps1 -Executable $exe -Output "$pwd/rc-evidence/request" -BridgeClient "$target/release/examples/bridge_client.exe"
+          if ($LASTEXITCODE) { throw 'Typed integration failed.' }
+      - name: Build the pinned shared V3 wrapper and wait for the real packer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v3-rc-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $tools = Join-Path $work 'sdk'
+          cargo +1.100.1 install --git https://github.com/native-rs/sdk --rev $env:NATIVE_SETUP_REV native-setup --locked --root $tools
+          if ($LASTEXITCODE) { throw 'Could not build the pinned shared native-setup.' }
+          $stage = (New-Item -ItemType Directory -Path (Join-Path $work 'payload')).FullName
+          Copy-Item -LiteralPath (Join-Path $work 'target-candidate/release/pack-desktop.exe') -Destination (Join-Path $stage 'Pack.exe')
+          Copy-Item -LiteralPath 'installer/gpui-apache.txt','media/FLUENT-LICENSE.txt' -Destination $stage
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
+          $manifest = Get-Content setup.json -Raw | ConvertFrom-Json
+          if ($version -cne '0.3.2' -or $manifest.arp -cne 'native.Pack.Preview_is1' -or
+              $manifest.id -cne 'native.pack' -or $manifest.exe -cne 'Pack.exe' -or
+              $manifest.dir -cne 'native\Pack Preview' -or $manifest.display -cne 'Pack Preview') {
+              throw 'RC must preserve the tested Preview identity and package dialect.'
+          }
+          $manifest.version = $version
+          $manifestFile = Join-Path $work 'setup.json'
+          $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifestFile -Encoding utf8NoBOM
+          $out = (New-Item -ItemType Directory -Path 'rc-no-release').FullName
+          $asset = Join-Path $out "Pack-Preview-Setup-$version-x64.exe"
+          $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $tools 'bin/native-setup.exe'))
+          $start.UseShellExecute = $false
+          foreach ($part in @('pack','--manifest',$manifestFile,'--payload',$stage,'--out',$asset)) {
+              $start.ArgumentList.Add($part)
+          }
+          $packer = [Diagnostics.Process]::Start($start)
+          try {
+              if (!$packer.WaitForExit(120000)) { $packer.Kill(); throw 'V3 package tool timed out.' }
+              if ($packer.ExitCode -ne 0) { throw "V3 package tool failed: $($packer.ExitCode)" }
+          } finally { $packer.Dispose() }
+          if (!(Test-Path -LiteralPath $asset -PathType Leaf) -or !(Get-Item -LiteralPath $asset).Length) { throw 'No installer produced.' }
+          [ordered]@{
+              checkout=$env:GITHUB_SHA; approved_ui=$env:APPROVED_UI; reviewed_product_tree='c6add91679d07001d9c7411840210f8a8fa1097c'
+              sdk_rev=$env:NATIVE_SETUP_REV
+              pack_exe_sha256=(Get-FileHash -LiteralPath (Join-Path $stage 'Pack.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+              setup_sha256=(Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+              release_approved=$false
+          } | ConvertTo-Json | Set-Content -LiteralPath 'rc-evidence/installer-identities.json' -Encoding utf8NoBOM
+          'RC ONLY — DO NOT RELEASE. Unsigned disposable validation payload; not a GitHub Release or Hub feed update.' |
+              Set-Content -LiteralPath (Join-Path $out 'DO-NOT-RELEASE.txt') -Encoding utf8NoBOM
+      - name: Upgrade official 0.3.1 in a Unicode folder, launch Start shortcut, remove and reinstall
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v3-rc-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          ./scripts/check-v3-rc-pack.ps1 -Setup "$pwd/rc-no-release/Pack-Preview-Setup-0.3.2-x64.exe" -Binary "$work/payload/Pack.exe" -Evidence "$pwd/rc-evidence/setup"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: pack-0.3.2-v3-RC-DO-NOT-RELEASE
+          path: rc-no-release/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pack-0.3.2-v3-rc-evidence
+          path: rc-evidence/
+          if-no-files-found: warn
+          retention-days: 7
