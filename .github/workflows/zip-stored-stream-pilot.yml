@@ -1,0 +1,68 @@
+name: Pack Stored ZIP performance pilot
+
+on:
+  push:
+    branches: [bench/pack-zip-stored-stream]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zip-stored-stream-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACK_REFERENCE: b448700dc366276c70436598a613c72d7d56208b
+
+jobs:
+  compare:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/bench/pack-zip-stored-stream'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require only this Pack 0.3.1 pilot
+        run: |
+          git merge-base --is-ancestor $env:PACK_REFERENCE HEAD
+          if ($LASTEXITCODE) { throw 'Baseline is not an ancestor' }
+          $allowed = @('.github/workflows/zip-stored-stream-pilot.yml','scripts/measure-zip-stored.ps1','scripts/zip-stored-fixtures.py','src/parallel.rs','tests/archives.rs')
+          $diff = @(git diff --name-only $env:PACK_REFERENCE HEAD)
+          if ($LASTEXITCODE -or (Compare-Object @($allowed | Sort-Object) @($diff | Sort-Object))) {
+              throw "Unexpected source delta: $($diff -join ', ')"
+          }
+          git worktree add --detach "$env:RUNNER_TEMP/pack-0.3.1-reference" $env:PACK_REFERENCE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP/pack-zip-stored-target" | Add-Content -LiteralPath $env:GITHUB_ENV
+      - name: Build exact baseline and candidate CLI, test the candidate
+        run: |
+          $bin = Join-Path $env:CARGO_TARGET_DIR 'release/native-pack.exe'
+          Push-Location "$env:RUNNER_TEMP/pack-0.3.1-reference"
+          try {
+              cargo build --locked --release -p native-pack --bin native-pack
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              Copy-Item -LiteralPath $bin -Destination "$env:RUNNER_TEMP/pack-031.exe"
+          } finally { Pop-Location }
+          cargo build --locked --release -p native-pack --bin native-pack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath $bin -Destination "$env:RUNNER_TEMP/pack-candidate.exe"
+          cargo test --locked --release -p native-pack --lib --tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify identical archives and benchmark fourteen alternating pairs on NTFS
+        run: |
+          ./scripts/measure-zip-stored.ps1 -Baseline "$env:RUNNER_TEMP/pack-031.exe" -Candidate "$env:RUNNER_TEMP/pack-candidate.exe" -Evidence "$env:RUNNER_TEMP/pack-zip-stored-evidence"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pack-zip-stored-windows-evidence
+          path: ${{ runner.temp }}/pack-zip-stored-evidence/*.json
+          if-no-files-found: warn

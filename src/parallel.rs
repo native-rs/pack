@@ -111,6 +111,40 @@ pub(super) fn batch(
         }
     }
     queue.truncate(index);
+    if let Destination::Zip(zip) = &mut output
+        && batches
+            .iter()
+            .flatten()
+            .all(|(path, _, _)| compression_method(path) == CompressionMethod::Stored)
+    {
+        // Stored members have nothing to compress in parallel. Write them in the
+        // existing order without creating whole ZIP chunks only to copy them back.
+        let mut buffer = vec![0; 128 * 1024];
+        for group in batches {
+            let count = group.len() as u64;
+            let mut bytes = 0;
+            for (path, name, len) in group {
+                check_cancelled(cancelled)?;
+                let mut file = File::open(path)?.take(len + 1);
+                zip.start_file(
+                    name,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+                )
+                .map_err(zip_error)?;
+                let mut read = 0;
+                transfer(&mut file, zip, &mut buffer, cancelled, |n| read += n)?;
+                if read != len {
+                    return Err(invalid("Исходный файл изменился"));
+                }
+                bytes += read;
+            }
+            check_cancelled(cancelled)?;
+            current.bytes += bytes;
+            current.files += count;
+            progress(*current);
+        }
+        return Ok(true);
+    }
     std::thread::scope(|scope| -> io::Result<()> {
         let mut tasks = Vec::new();
         for group in batches {
