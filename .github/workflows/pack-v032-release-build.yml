@@ -1,0 +1,243 @@
+name: Pack 0.3.2 – verified release build only
+
+on:
+  push:
+    branches: [release-build/pack-v0.3.2]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pack-0-3-2-release-build
+  cancel-in-progress: false
+
+env:
+  REVIEWED_MAIN: b448700dc366276c70436598a613c72d7d56208b
+  APPROVED_UI: 4eb0561278eed229d11baac4b7ba7ae0ff4d8b3a
+  REVIEWED_QA: 8c0bfa152080b281551ffb369e539078bc5d42b2
+  REVIEWED_QA_TREE: c9ecb2e028a0ba1100dbf32a65527898815df23a
+  APPROVED_SETUP_RECIPE: f2f051c9120cf033ed20ac052bf596ae956351e9
+  NATIVE_SETUP_REV: 464e45acd02f2d439414db23b2709c9f49af5260
+  OFFICIAL_7ZR_SHA256: e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/release-build/pack-v0.3.2'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require exact Pack 0.3.2 source and restrict the release-build-only delta
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or !$env:RUNNER_TEMP -or $PSVersionTable.PSVersion -lt [version]'7.4' -or
+              $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows with PowerShell 7.4+ only.' }
+          foreach ($ancestor in @($env:REVIEWED_MAIN,$env:APPROVED_UI,$env:REVIEWED_QA)) {
+              git merge-base --is-ancestor $ancestor HEAD
+              if ($LASTEXITCODE) { throw "Ref is not a descendant of $ancestor." }
+          }
+          $tree = (& git rev-parse "$($env:REVIEWED_QA)^{tree}").Trim()
+          if ($LASTEXITCODE -or $tree -cne $env:REVIEWED_QA_TREE) { throw 'Unexpected verified QA tree.' }
+          $head = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA) { throw 'Wrong checkout.' }
+          git diff --quiet $env:APPROVED_UI $env:REVIEWED_QA -- desktop
+          if ($LASTEXITCODE) { throw 'QA altered the approved desktop source.' }
+          $allowed = @('.github/workflows/pack-v032-release-build.yml','release-notes/v0.3.2.md',
+                       'scripts/check-v3-rc-pack.ps1','scripts/verify-pack-v032-package.py')
+          $delta = @(git diff --name-only $env:REVIEWED_QA HEAD)
+          if ($LASTEXITCODE -or (Compare-Object @($allowed | Sort-Object) @($delta | Sort-Object))) {
+              throw "Unexpected release source delta: $($delta -join ', ')"
+          }
+          $recipe = (& git rev-parse 'HEAD:setup.json').Trim()
+          if ($LASTEXITCODE -or $recipe -cne $env:APPROVED_SETUP_RECIPE) { throw 'Pack installation recipe changed.' }
+          $version = python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"]); print(tomllib.load(open("desktop/Cargo.toml", "rb"))["package"]["version"])'
+          if ($LASTEXITCODE -or @($version).Count -ne 2 -or @($version | Where-Object { $_ -cne '0.3.2' }).Count) {
+              throw 'Both packages must be 0.3.2.'
+          }
+      - name: Build exact isolated Pack binaries and run archive regression tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v032-release-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $null = New-Item -ItemType Directory -Path $work
+          $evidence = (New-Item -ItemType Directory -Path 'release-evidence').FullName
+          $ref = Join-Path $work 'ref'
+          git worktree add --detach $ref $env:APPROVED_UI
+          if ($LASTEXITCODE) { throw 'Could not materialize the approved UI reference.' }
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          if ($LASTEXITCODE) { throw 'Could not install pinned Rust toolchain.' }
+          $ids = [ordered]@{}
+          foreach ($item in @(@{Name='baseline'; Source=$ref}, @{Name='candidate'; Source=$PWD.Path})) {
+              $target = Join-Path $work "target-$($item.Name)"
+              $manifest = Join-Path $item.Source 'Cargo.toml'
+              $sha = (& git -C $item.Source rev-parse HEAD).Trim()
+              if ($LASTEXITCODE) { throw 'Could not identify source checkout.' }
+              cargo +1.100.1 build --locked --release --manifest-path $manifest --target-dir $target -p native-pack --bin native-pack
+              if ($LASTEXITCODE) { throw "CLI build failed: $($item.Name)" }
+              $exe = Join-Path $target 'release/native-pack.exe'
+              $ids[$item.Name] = [ordered]@{commit=$sha; sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash}
+          }
+          $ids | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'cli-build-identities.json') -Encoding utf8NoBOM
+          if ($ids.baseline.commit -cne $env:APPROVED_UI -or $ids.baseline.commit -ceq $ids.candidate.commit -or
+              $ids.baseline.sha256 -ceq $ids.candidate.sha256) { throw 'Invalid pair: source reference or executable identity did not differ.' }
+          cargo +1.100.1 fmt --all -- --check
+          if ($LASTEXITCODE) { throw 'Cargo formatting failed.' }
+          $target = Join-Path $work 'target-candidate'
+          cargo +1.100.1 clippy --workspace --all-targets --locked --target-dir $target -- -D warnings
+          if ($LASTEXITCODE) { throw 'Strict Windows workspace lint failed.' }
+          $rustLog = Join-Path $evidence 'archive-tests.txt'
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($suite in @(
+              @{Options=@('--lib'); Name='library'; Count=7},
+              @{Options=@('--bin','native-pack'); Name='cli'; Count=3},
+              @{Options=@('--test','archives'); Name='archives'; Count=10},
+              @{Options=@('--test','desktop_semantics'); Name='desktop_semantics'; Count=2},
+              @{Options=@('--test','formats'); Name='formats'; Count=10},
+              @{Options=@('--test','seven_performance_paths'); Name='seven_performance_paths'; Count=1}
+          )) {
+              "=== $($suite.Name) ($($suite.Count) expected) ===" | Tee-Object -FilePath $rustLog -Append
+              $options = $suite.Options
+              $lines = @(& cargo +1.100.1 test --color never --locked --release --target-dir $target -p native-pack @options -- --color never 2>&1)
+              $code = $LASTEXITCODE
+              $lines | ForEach-Object { "$_" } | Tee-Object -FilePath $rustLog -Append
+              $result = @($lines | Where-Object { "$_" -match '^test result:' })
+              $expected = "^test result: ok\. $($suite.Count) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+              if ($code -ne 0 -or $result.Count -ne 1 -or "$($result[0])" -notmatch $expected) {
+                  throw "$($suite.Name) did not pass in full (exit: $code, summary: $($result -join ' | '))."
+              }
+          }
+      - name: Verify five matched ZIP, 7z, TAR variants via independent readers
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v032-release-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $seven = Join-Path $work 'official-7zr-26.06.exe'
+          Invoke-WebRequest -Uri 'https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe' -OutFile $seven -MaximumRetryCount 2 -TimeoutSec 45
+          if ((Get-Item -LiteralPath $seven).Length -ne 600064 -or
+              (Get-FileHash -LiteralPath $seven -Algorithm SHA256).Hash -ine $env:OFFICIAL_7ZR_SHA256) {
+              throw 'Official 7-Zip verifier does not match the reviewed bytes.'
+          }
+          python scripts/check-combined-compatibility.py --baseline "$work/target-baseline/release/native-pack.exe" --combined "$work/target-candidate/release/native-pack.exe" --seven $seven --seven-sha $env:OFFICIAL_7ZR_SHA256 --evidence release-evidence
+          if ($LASTEXITCODE) { throw 'Independent compatibility gate failed.' }
+      - name: Build and verify the actual standalone Rust desktop redesign
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v032-release-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $target = Join-Path $work 'target-candidate'
+          cargo +1.100.1 build --locked --release --target-dir $target -p pack-desktop --bins --example bridge_client
+          if ($LASTEXITCODE) { throw 'Rust desktop build failed.' }
+          $exe = Join-Path $target 'release/pack-desktop.exe'
+          powershell.exe -NoProfile -File ./scripts/verify-redesign.ps1 -Executable $exe -Output "$pwd/release-evidence/redesign"
+          if ($LASTEXITCODE) { throw 'Windows desktop redesign checks failed.' }
+          powershell.exe -NoProfile -File ./scripts/preview-window.ps1 -Executable $exe -Output "$pwd/release-evidence/request" -BridgeClient "$target/release/examples/bridge_client.exe"
+          if ($LASTEXITCODE) { throw 'Typed integration failed.' }
+      - name: Build a fresh standalone V3 setup from this run only
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v032-release-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $tools = Join-Path $work 'sdk'
+          cargo +1.100.1 install --git https://github.com/native-rs/sdk --rev $env:NATIVE_SETUP_REV native-setup --locked --root $tools
+          if ($LASTEXITCODE) { throw 'Could not build the pinned shared native-setup.' }
+          $stage = (New-Item -ItemType Directory -Path (Join-Path $work 'payload')).FullName
+          Copy-Item -LiteralPath (Join-Path $work 'target-candidate/release/pack-desktop.exe') -Destination (Join-Path $stage 'Pack.exe')
+          Copy-Item -LiteralPath 'installer/gpui-apache.txt','media/FLUENT-LICENSE.txt' -Destination $stage
+          $manifest = Get-Content setup.json -Raw | ConvertFrom-Json
+          $manifest.version = '0.3.2'
+          $manifestFile = Join-Path $work 'setup.json'
+          $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifestFile -Encoding utf8NoBOM
+          $out = (New-Item -ItemType Directory -Path 'release-build').FullName
+          $asset = Join-Path $out 'Pack-Preview-Setup-0.3.2-x64.exe'
+          $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $tools 'bin/native-setup.exe'))
+          $start.UseShellExecute = $false
+          foreach ($part in @('pack','--manifest',$manifestFile,'--payload',$stage,'--out',$asset)) {
+              $start.ArgumentList.Add($part)
+          }
+          $packer = [Diagnostics.Process]::Start($start)
+          try {
+              if (!$packer.WaitForExit(120000)) { $packer.Kill(); throw 'V3 package tool timed out.' }
+              if ($packer.ExitCode) { throw "V3 package tool failed: $($packer.ExitCode)" }
+          } finally { $packer.Dispose() }
+          $digest = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          $identity = @(python scripts/verify-pack-v032-package.py $asset --sha256 $digest)
+          if ($LASTEXITCODE -or $identity.Count -ne 1) { throw 'Wrong or invalid SDK asset identity.' }
+          $identity[0] | Set-Content -LiteralPath 'release-evidence/package-identity.json' -Encoding utf8NoBOM
+      - name: Install those exact bytes on clean Windows and over official Pack 0.3.1
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v032-release-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $asset = (Resolve-Path 'release-build/Pack-Preview-Setup-0.3.2-x64.exe').Path
+          $before = Get-Content -LiteralPath 'release-evidence/package-identity.json' -Raw | ConvertFrom-Json
+          $binary = Join-Path $work 'payload/Pack.exe'
+          $payload = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          ./scripts/check-v3-rc-pack.ps1 -Setup $asset -Binary $binary -Evidence "$pwd/release-evidence/setup"
+          $setupHash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($before.digest -cne "sha256:$setupHash" -or $before.size -ne (Get-Item -LiteralPath $asset).Length -or
+              $payload -ine (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash) { throw 'Verified package bytes changed.' }
+          $name = [IO.Path]::GetFileName($asset)
+          [IO.File]::WriteAllText("$asset.sha256", "$setupHash  $name`n", [Text.Encoding]::ASCII)
+          $expected = @($name, "$name.sha256")
+          $actual = @(Get-ChildItem (Split-Path $asset) -Force | ForEach-Object Name)
+          if (Compare-Object @($expected | Sort-Object) @($actual | Sort-Object)) { throw 'Unexpected release asset.' }
+          $commit = (& git rev-parse HEAD).Trim()
+          $tree = (& git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -or $commit -cne $env:GITHUB_SHA) { throw 'Package checkout changed.' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $asset
+          [ordered]@{
+              purpose='release-designated-build-only'; upload_to_public_releases=$false; publication_approved=$false
+              repository=$env:GITHUB_REPOSITORY; repository_id=$env:GITHUB_REPOSITORY_ID; ref=$env:GITHUB_REF
+              run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT; commit=$commit; tree=$tree
+              reviewed_main=$env:REVIEWED_MAIN; reviewed_qa=$env:REVIEWED_QA; approved_ui=$env:APPROVED_UI
+              sdk_rev=$env:NATIVE_SETUP_REV; checked_windows_os=[Environment]::OSVersion.VersionString
+              exe_name=$name; size=(Get-Item -LiteralPath $asset).Length; sha256=$setupHash; pack_exe_sha256=$payload
+              sidecar_sha256=(Get-FileHash -LiteralPath "$asset.sha256" -Algorithm SHA256).Hash.ToLowerInvariant()
+              authenticode_status="$($signature.Status)"; expected_pack_arp='native.Pack.Preview_is1'
+              checks=@('archive unit and named tests','strict Windows workspace lint','exact two-way archive compatibility',
+                       'Windows native desktop and typed integration','official Pack 0.3.1 to 0.3.2 with exact Hub switches',
+                       'wizard cancel with no changes','fresh 0.3.2, Start shortcut, normal usage and uninstall')
+          } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath 'release-evidence/release-build.json' -Encoding utf8NoBOM
+      - uses: actions/upload-artifact@v5
+        id: package
+        with:
+          name: pack-0.3.2-v3-windows-x64-release-build
+          path: release-build/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v5
+        if: always()
+        id: evidence
+        with:
+          name: pack-0.3.2-v3-release-build-evidence
+          path: release-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Record artifact identity for separate publication review
+        env:
+          PACKAGE_ID: ${{ steps.package.outputs.artifact-id }}
+          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
+          EVIDENCE_ID: ${{ steps.evidence.outputs.artifact-id }}
+          EVIDENCE_DIGEST: ${{ steps.evidence.outputs.artifact-digest }}
+        run: |
+          $packageDigest = $env:PACKAGE_DIGEST -creplace '^sha256:', ''
+          $evidenceDigest = $env:EVIDENCE_DIGEST -creplace '^sha256:', ''
+          if ($env:PACKAGE_ID -notmatch '^[1-9][0-9]*$' -or $env:EVIDENCE_ID -notmatch '^[1-9][0-9]*$' -or
+              $packageDigest -cnotmatch '^[0-9a-f]{64}$' -or $evidenceDigest -cnotmatch '^[0-9a-f]{64}$') {
+              throw 'The verified artifacts did not report complete provenance.'
+          }
+          @(
+              '### Pack 0.3.2: release-designated files, not a published release'
+              "- Checkout: $env:GITHUB_SHA"
+              "- Installer artifact: $env:PACKAGE_ID, ZIP SHA-256 $packageDigest"
+              "- Evidence artifact: $env:EVIDENCE_ID, ZIP SHA-256 $evidenceDigest"
+              '- No signing, tagging or public release action is performed by this workflow.'
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8NoBOM

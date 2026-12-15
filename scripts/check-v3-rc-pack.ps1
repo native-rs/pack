@@ -2,11 +2,12 @@ param([Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Binar
       [Parameter(Mandatory)][string]$Evidence)
 
 $ErrorActionPreference = 'Stop'
+$testRefs = @('refs/heads/qa/pack-0.3.2-v3-rc','refs/heads/release-build/pack-v0.3.2')
 if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:GITHUB_REPOSITORY -cne 'native-rs/pack' -or
-    $env:GITHUB_REF -cne 'refs/heads/qa/pack-0.3.2-v3-rc' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+    $env:GITHUB_REF -cnotin $testRefs -or $env:GITHUB_EVENT_NAME -cne 'push' -or
     $PSVersionTable.PSVersion -lt [version]'7.4') {
-    throw 'Only the disposable hosted Windows Pack RC can use this script.'
+    throw 'Only the disposable hosted Windows Pack 0.3.2 verification jobs can use this script.'
 }
 $repo = 'pack'
 $f = @{ Name = 'Pack'; Old = '0.3.1'; New = '0.3.2'; Bytes = 17869107
