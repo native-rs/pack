@@ -73,11 +73,24 @@ jobs:
           if ($ids.baseline.commit -cne $env:PACK_REFERENCE -or $ids.baseline.commit -ceq $ids.combined.commit -or
               $ids.baseline.sha256 -ceq $ids.combined.sha256) { throw 'Invalid pair: source reference or executable identity did not differ.' }
           $candidateTarget = Join-Path $work 'target-combined'
-          $tests = @(& cargo test --locked --release --target-dir $candidateTarget -p native-pack --lib --tests)
-          $testCode = $LASTEXITCODE
-          $tests | Tee-Object -FilePath (Join-Path $evidence 'rust-tests.txt')
-          if ($testCode -ne 0 -or ($tests -join [Environment]::NewLine) -notmatch 'test result: ok\. 4 passed;') {
-              throw 'Combined archive library/compatibility tests failed or did not run.'
+          $testLog = Join-Path $evidence 'rust-tests.txt'
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($suite in @(
+              @{ Name='lib'; Arguments=@('--lib'); Expected=5 },
+              @{ Name='archives'; Arguments=@('--test','archives'); Expected=10 },
+              @{ Name='formats'; Arguments=@('--test','formats'); Expected=10 }
+          )) {
+              # The library suite has one extra Windows-only free-space test.
+              "=== $($suite.Name) ($($suite.Expected) expected) ===" | Tee-Object -FilePath $testLog -Append
+              $suiteArguments = $suite.Arguments
+              $tests = @(& cargo test --color never --locked --release --target-dir $candidateTarget -p native-pack @suiteArguments -- --color never 2>&1)
+              $testCode = $LASTEXITCODE
+              $tests | ForEach-Object { "$_" } | Tee-Object -FilePath $testLog -Append
+              $summary = @($tests | Where-Object { "$_" -match '^test result:' })
+              $expected = "^test result: ok\. $($suite.Expected) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+              if ($testCode -ne 0 -or $summary.Count -ne 1 -or "$($summary[0])" -notmatch $expected) {
+                  throw "Combined $($suite.Name) suite failed or did not run in full (exit: $testCode, summary: $($summary -join ' | '))."
+              }
           }
       - name: Verify the matched formats with official 7-Zip and Python independent readers
         timeout-minutes: 12
