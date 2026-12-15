@@ -1,0 +1,114 @@
+name: Recheck exact Pack V3 installer payload
+on:
+  push:
+    branches: [installer/v3-pack-recheck]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  desktop:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/installer/v3-pack-recheck'
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      PILOT_HEAD: cd63eef8b75bf79f256eaf02da4f06e760a0e5ec
+      PILOT_RUN: '49583503810'
+      PILOT_JOB: '152681067637'
+      ARTIFACT_ID: '16900438524'
+      ARTIFACT_SHA: 0bca20083ad2bffdb738730e091081720f79bfcc28eff939400e3dee9eb4b760
+      BINARY_SHA: a362b3a7a5fa7cb7d31044d67a2509d498e5a2a04d86d1707091ec21bcc70cdb
+      SDK_REV: 6ea46237316e0280f25d5ad70cd5cfb167760852
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify the original build and download only its immutable payload archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$PILOT_HEAD" HEAD
+          expected=$'.github/workflows/pack-v3-recheck.yml\nscripts/check-v3-preview.ps1'
+          [[ "$(git diff --name-only "$PILOT_HEAD" HEAD)" == "$expected" ]]
+          git diff --exit-code HEAD -- setup.json installer scripts .github/workflows/pack-v3-recheck.yml
+          repo="$GITHUB_REPOSITORY"
+          gh api "repos/$repo/actions/runs/$PILOT_RUN" | jq -e --arg head "$PILOT_HEAD" '
+            .event == "push" and .status == "completed" and .conclusion == "failure" and .head_sha == $head and
+            .head_branch == "installer/v3-pilot" and .path == ".github/workflows/pack.yml" and .run_attempt == 1
+          ' >/dev/null
+          gh api "repos/$repo/actions/jobs/$PILOT_JOB" | jq -e --arg run "$PILOT_RUN" --arg head "$PILOT_HEAD" '
+            .name == "desktop" and .status == "completed" and .conclusion == "failure" and
+            .run_id == ($run | tonumber) and .head_sha == $head and
+            any(.steps[]; .name == "Run cargo build --locked --release -p pack-desktop --bins --example bridge_client" and .conclusion == "success") and
+            any(.steps[]; .name == "Open a ZIP on the Windows desktop" and .conclusion == "success") and
+            any(.steps[]; .name == "Verify typed ZIP request and repeated extraction" and .conclusion == "success") and
+            any(.steps[]; .name == "Package native. Preview" and .conclusion == "success") and
+            any(.steps[]; .name == "Upgrade the official Pack Preview to V3 and verify installed functionality" and .conclusion == "failure")
+          ' >/dev/null
+          gh api "repos/$repo/actions/artifacts/$ARTIFACT_ID" | jq -e \
+            --arg id "$ARTIFACT_ID" --arg digest "sha256:$ARTIFACT_SHA" --arg run "$PILOT_RUN" --arg head "$PILOT_HEAD" '
+            .id == ($id | tonumber) and .name == "pack-windows-x64" and .expired == false and .digest == $digest and
+            .workflow_run.id == ($run | tonumber) and .workflow_run.head_sha == $head and
+            .workflow_run.repository_id == 1492605713 and .workflow_run.head_repository_id == 1492605713
+          ' >/dev/null
+          work="$RUNNER_TEMP/pack-v3-recheck-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir "$work"
+          gh api "repos/$repo/actions/artifacts/$ARTIFACT_ID/zip" > "$work/exact.zip"
+          [[ "$(sha256sum < "$work/exact.zip" | cut -d ' ' -f1)" == "$ARTIFACT_SHA" ]]
+      - name: Extract exact Pack executable and rebuild only the disposable V3 wrapper
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $PSVersionTable.PSVersion -lt [version]'7.4') {
+            throw 'Recheck needs disposable GitHub-hosted Windows and PowerShell 7.4+.'
+          }
+          $work = Join-Path $env:RUNNER_TEMP "pack-v3-recheck-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $stage = New-Item -ItemType Directory -Path (Join-Path $work 'files')
+          $exe = Join-Path $stage.FullName 'Pack.exe'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $work 'exact.zip'))
+          try {
+            if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].FullName -cne 'pack-desktop.exe' -or
+                $zip.Entries[0].Length -ne 15735296) { throw 'Unexpected candidate artifact layout' }
+            $source = $zip.Entries[0].Open()
+            try {
+              $target = [IO.File]::Open($exe,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
+              try { $source.CopyTo($target) } finally { $target.Dispose() }
+            } finally { $source.Dispose() }
+          } finally { $zip.Dispose() }
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $env:BINARY_SHA) { throw 'Candidate Pack executable hash mismatch' }
+          Copy-Item -LiteralPath installer/gpui-apache.txt -Destination $stage.FullName
+          $manifest = Get-Content setup.json -Raw | ConvertFrom-Json
+          $manifest.version = '0.3.2'
+          $manifestFile = Join-Path $work 'setup.json'
+          [IO.File]::WriteAllText($manifestFile,($manifest | ConvertTo-Json),(New-Object Text.UTF8Encoding $false))
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { throw 'Could not pin Rust toolchain' }
+          $tools = Join-Path $work 'sdk'
+          cargo +1.100.1 install --git https://github.com/native-rs/sdk --rev $env:SDK_REV native-setup --locked --root $tools
+          if ($LASTEXITCODE) { throw 'Could not build the pinned SDK wrapper' }
+          $setup = Join-Path $work 'Pack-Preview-Setup-0.3.2-x64.exe'
+          $engine = Join-Path $tools 'bin/native-setup.exe'
+          & $engine pack --manifest $manifestFile --payload $stage.FullName --out $setup
+          if ($LASTEXITCODE -or !(Get-Item -LiteralPath $setup).Length) { throw 'Disposable wrapper packing failed' }
+          $evidence = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'pack-v3-recheck-evidence')
+          [ordered]@{
+            pilot_head=$env:PILOT_HEAD; pilot_run=$env:PILOT_RUN; payload_artifact=$env:ARTIFACT_ID
+            payload_sha256=$env:BINARY_SHA; sdk_rev=$env:SDK_REV
+            rebuilt_setup_sha256=(Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+            setup_provenance='New disposable wrapper; only Pack.exe is byte-identical to the earlier verified Windows build'
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence.FullName 'source.json') -Encoding utf8NoBOM
+      - name: Diagnose the original shortcut, then require a genuine V3 upgrade
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP "pack-v3-recheck-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          ./scripts/check-v3-preview.ps1 -Setup (Join-Path $work 'Pack-Preview-Setup-0.3.2-x64.exe') `
+            -Binary (Join-Path $work 'files/Pack.exe') -Evidence (Join-Path $env:RUNNER_TEMP 'pack-v3-recheck-evidence')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pack-v3-recheck-diagnostics
+          path: ${{ runner.temp }}/pack-v3-recheck-evidence
+          if-no-files-found: ignore

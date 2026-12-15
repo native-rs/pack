@@ -2,8 +2,9 @@ param([Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Binar
       [Parameter(Mandatory)][string]$Evidence)
 
 $ErrorActionPreference = 'Stop'
+$recheck = $env:GITHUB_REPOSITORY -ceq 'native-rs/pack' -and $env:GITHUB_REF -ceq 'refs/heads/installer/v3-pack-recheck'
 if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_REF -cne 'refs/heads/installer/v3-pilot' -or
+    (!$recheck -and $env:GITHUB_REF -cne 'refs/heads/installer/v3-pilot') -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REPOSITORY -cnotmatch '^native-rs/(pack|run)$') {
     throw 'Only the disposable hosted Windows Preview pilot can use this script.'
 }
@@ -24,6 +25,7 @@ $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ("$repo-v
 $evidence = (New-Item -ItemType Directory -Force -Path $Evidence).FullName
 # These two apps read native Core preferences and register from LOCALAPPDATA.
 # Use a private catalog; Windows ARP/Start menu still use this disposable runner's real HKCU.
+$originalLocalAppData = $env:LOCALAPPDATA
 $env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path $work.FullName 'Local')).FullName
 $dir = Join-Path $work.FullName "$($f.Name) Preview пользователь"
 $exe = Join-Path $dir "$($f.Name).exe"
@@ -34,9 +36,19 @@ $userFile = Join-Path $dir 'мои данные.txt'
 $arpPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $key = Join-Path $arpPath "native.$($f.Name).Preview_is1"
 $other = Join-Path $arpPath "native.$($f.Name)_is1"
-$link = Join-Path ([Environment]::GetFolderPath('Programs')) "native.\$($f.Name) Preview.lnk"
+$programs = [Environment]::GetFolderPath('Programs')
+if ([string]::IsNullOrWhiteSpace($programs)) { throw 'Windows Programs known folder is unavailable.' }
+$sdkPrograms = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+$links = @(
+    (Join-Path $programs "native.\$($f.Name) Preview.lnk"),
+    (Join-Path $programs "native\$($f.Name) Preview.lnk")
+)
+$sdkLink = Join-Path $sdkPrograms "native.\$($f.Name) Preview.lnk"
+$sdkLog = Join-Path $env:LOCALAPPDATA "native\setup\native.$repo.log"
+$script:installProofNumber = 0
 $shell = New-Object -ComObject WScript.Shell
-if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $other) -or (Test-Path -LiteralPath $link)) {
+if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $other) -or
+    @(@($links + $sdkLink) | Where-Object { Test-Path -LiteralPath $_ }).Count) {
     throw 'Expected no Preview or Inno install; this pilot never converts or replaces the Inno profile.'
 }
 
@@ -59,33 +71,77 @@ function Assert-Footer([string]$File) {
     } finally { $s.Dispose() }
 }
 function Assert-Install([string]$Version, [string]$ExpectedBinary = '') {
-    $arp = Get-ItemProperty -LiteralPath $key
-    if ($arp.DisplayVersion -cne $Version -or $arp.DisplayName -cne "$($f.Name) Preview" -or
+    $arp = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+    $expectedPath = [V3Preview]::FinalFile($exe)
+    $diag = [ordered]@{
+        expected_version = $Version; expected_exe = $exe; installed_exe_final = $expectedPath
+        arp_version = $arp.DisplayVersion; arp_name = $arp.DisplayName; arp_path = $arp.InstallLocation
+        arp_icon = $arp.DisplayIcon; arp_remove = $arp.UninstallString; arp_quiet_remove = $arp.QuietUninstallString
+        other_arp_present = (Test-Path -LiteralPath $other)
+        programs_known_folder = $programs; sdk_programs_from_appdata = $sdkPrograms
+        marker_path = $marker; marker_present = (Test-Path -LiteralPath $marker -PathType Leaf)
+        marker_target = $null; marker_final = $null; marker_error = $null; shortcuts = @()
+        sdk_log = if (Test-Path -LiteralPath $sdkLog) { @(Get-Content -LiteralPath $sdkLog -Tail 30) } else { @() }
+    }
+    if ($diag.marker_present) {
+        try {
+            $diag.marker_target = (Get-Content -LiteralPath $marker -Raw -Encoding utf8).Trim()
+            $diag.marker_final = [V3Preview]::FinalFile($diag.marker_target)
+        } catch { $diag.marker_error = $_.Exception.Message }
+    }
+    $realLinks = @{}
+    foreach ($probe in @($links + $sdkLink) | Sort-Object -Unique) {
+        $row = [ordered]@{
+            path = $probe; in_programs_known_folder = $probe -in $links
+            final_link = [V3Preview]::FinalFile($probe); target = $null; target_final = $null; error = $null
+        }
+        if ($row.final_link) {
+            try {
+                # Read only; CreateShortcut is never saved and is only called on an existing .lnk.
+                $row.target = [string]$shell.CreateShortcut($probe).TargetPath
+                $row.target_final = [V3Preview]::FinalFile($row.target)
+            } catch { $row.error = $_.Exception.Message }
+        }
+        if ($row.in_programs_known_folder -and $row.final_link -and
+            (!$realLinks.ContainsKey($row.final_link) -or $row.target_final)) { $realLinks[$row.final_link] = $row }
+        $diag.shortcuts += $row
+    }
+    $script:installProofNumber++
+    $proof = Join-Path $evidence ('{0:D2}-install-{1}.json' -f $script:installProofNumber,$Version)
+    $diag | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath $proof -Encoding utf8NoBOM
+    if (!$arp -or $arp.DisplayVersion -cne $Version -or $arp.DisplayName -cne "$($f.Name) Preview" -or
         $arp.InstallLocation -ne $dir -or $arp.DisplayIcon -ne $exe -or
         $arp.UninstallString -ne ('"' + $remove + '"') -or
-        $arp.QuietUninstallString -ne ('"' + $remove + '" /silent') -or (Test-Path -LiteralPath $other)) {
-        throw "$Version did not keep its existing Preview ARP identity and install path."
+        $arp.QuietUninstallString -ne ('"' + $remove + '" /silent') -or $diag.other_arp_present) {
+        throw "$Version did not keep its existing Preview ARP identity and install path; see $proof."
     }
-    if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne $exe -or
-        !(Test-Path -LiteralPath $link -PathType Leaf) -or $shell.CreateShortcut($link).TargetPath -ne $exe) {
-        throw "$Version did not register the installed application and Start shortcut."
+    if (!$expectedPath -or !$diag.marker_final -or $diag.marker_final -ne $expectedPath) {
+        throw "$Version catalog marker is missing, unreadable or points to a different file; see $proof."
+    }
+    if ($realLinks.Count -ne 1) {
+        throw "$Version did not create exactly one existing Pack Start shortcut in the real Windows Programs folder; see $proof."
+    }
+    $onlyLink = @($realLinks.Values)[0]
+    if (!$onlyLink.target_final -or $onlyLink.target_final -ne $expectedPath) {
+        throw "$Version Start shortcut is unreadable or has the wrong target; see $proof."
     }
     if ($ExpectedBinary -and (Get-FileHash -LiteralPath $exe).Hash -ne $ExpectedBinary) {
         throw 'The installed EXE is not the one built in the same CI job.'
     }
     Assert-Footer $remove
+    $script:lastVerifiedMarker = $diag.marker_target
 }
 function Remove-App([string]$Alias) {
     Invoke-Setup $remove @($Alias)
     for ($i = 0; $i -lt 100 -and (Test-Path -LiteralPath $remove); $i++) { Start-Sleep -Milliseconds 100 }
-    foreach ($item in $remove, $exe, $key, $link, $other) {
+    foreach ($item in @($remove, $exe, $key, $other) + $links + $sdkLink) {
         if (Test-Path -LiteralPath $item) { throw "Still installed after removal: $item" }
     }
     # The old installer can leave an inert catalog marker. It must not point at a
     # surviving executable or silently switch to a different install.
     if (Test-Path -LiteralPath $marker) {
         $m = (Get-Content -LiteralPath $marker -Raw).Trim()
-        if ($m -ne $exe -or (Test-Path -LiteralPath $m)) { throw 'Unexpected live component after removal.' }
+        if ($m -ne $script:lastVerifiedMarker -or [V3Preview]::FinalFile($m)) { throw 'Unexpected live or changed component marker after removal.' }
     }
 }
 function Assert-Profile {
@@ -96,7 +152,10 @@ function Assert-Profile {
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -TypeDefinition @'
 using System;
+using System.IO;
+using System.Text;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 public static class V3Preview {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -106,6 +165,20 @@ public static class V3Preview {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(
         IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint length, uint flags);
+    public static string FinalFile(string file) {
+        if (String.IsNullOrWhiteSpace(file) || !Path.IsPathFullyQualified(file)) return null;
+        try {
+            using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                var path = new StringBuilder(32768);
+                uint length = GetFinalPathNameByHandleW(stream.SafeFileHandle, path, (uint)path.Capacity, 0);
+                return length > 0 && length < path.Capacity ? path.ToString() : null;
+            }
+        } catch (IOException) { return null; }
+          catch (UnauthorizedAccessException) { return null; }
+          catch (ArgumentException) { return null; }
+    }
     public static IntPtr Message(IntPtr hwnd, int id, uint msg, IntPtr wp, IntPtr lp) {
         IntPtr result, child = GetDlgItem(hwnd, id);
         if (child == IntPtr.Zero || !IsWindowVisible(child) ||
@@ -178,45 +251,66 @@ $digest = (Get-FileHash -LiteralPath $Setup).Hash.ToLowerInvariant()
 Set-Content -LiteralPath "$Setup.sha256" -Value "$digest  $candidate" -Encoding ascii
 $expected = (Get-FileHash -LiteralPath $Binary).Hash
 
-Invoke-Setup $previous @('/silent', ('"/DIR=' + $dir + '"'))
-Assert-Install $f.Old
-$oldHash = (Get-FileHash -LiteralPath $exe).Hash
-New-Item -ItemType Directory -Force -Path (Split-Path $profile) | Out-Null
-Set-Content -LiteralPath $profile -Encoding utf8 -Value "{`"schema`":1,`"shared`":{`"theme`":`"dark`",`"notifications`":false},`"shortcuts`":{`"native.$repo`":`"F`"}}"
-Set-Content -LiteralPath $userFile -Encoding utf8 -Value 'Сохрани этот файл.'
-$hashProfile = (Get-FileHash -LiteralPath $profile).Hash
-$hashUser = (Get-FileHash -LiteralPath $userFile).Hash
+try {
+    Invoke-Setup $previous @('/silent', ('"/DIR=' + $dir + '"'))
+    Assert-Install $f.Old
+    $oldHash = (Get-FileHash -LiteralPath $exe).Hash
+    New-Item -ItemType Directory -Force -Path (Split-Path $profile) | Out-Null
+    Set-Content -LiteralPath $profile -Encoding utf8 -Value "{`"schema`":1,`"shared`":{`"theme`":`"dark`",`"notifications`":false},`"shortcuts`":{`"native.$repo`":`"F`"}}"
+    Set-Content -LiteralPath $userFile -Encoding utf8 -Value 'Сохрани этот файл.'
+    $hashProfile = (Get-FileHash -LiteralPath $profile).Hash
+    $hashUser = (Get-FileHash -LiteralPath $userFile).Hash
 
-Test-Wizard
-Assert-Install $f.Old $oldHash
-Assert-Profile
-# Exact Hub quiet switches, no /DIR: keep the previously registered custom location.
-Invoke-Setup $Setup @('/silent','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',
-                     '/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS','/S')
-Assert-Install $f.New $expected
-Assert-Profile
-if ($repo -ceq 'pack') {
-    # The existing standalone smoke opens and extracts an actual ZIP from the installed binary,
-    # verifying file hashes; no Path, Hub or Bridge is required.
-    powershell.exe -NoProfile -File "$PSScriptRoot/preview-window.ps1" -Executable $exe -Output (Join-Path $evidence 'installed')
-    if ($LASTEXITCODE) { throw 'Installed Pack ZIP extraction failed.' }
-} else {
-    $p = Start-Process -FilePath $exe -PassThru
-    try {
-        $null = $p.Handle
-        $hwnd = Wait-Window $p
-        if ($p.MainWindowTitle -cne 'native. / Run') { throw 'Installed Run did not open its standalone window.' }
-        Capture $hwnd '02-installed-run'
-    } finally {
-        if (!$p.HasExited -and !($p.CloseMainWindow() -and $p.WaitForExit(6000))) { $p.Kill() }
-        $p.Dispose()
+    Test-Wizard
+    Assert-Install $f.Old $oldHash
+    Assert-Profile
+    # Exact Hub quiet switches, no /DIR: keep the previously registered custom location.
+    Invoke-Setup $Setup @('/silent','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',
+                         '/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS','/S')
+    Assert-Install $f.New $expected
+    Assert-Profile
+    if ($repo -ceq 'pack') {
+        # The existing standalone smoke opens and extracts an actual ZIP from the installed binary,
+        # verifying file hashes; no Path, Hub or Bridge is required.
+        powershell.exe -NoProfile -File "$PSScriptRoot/preview-window.ps1" -Executable $exe -Output (Join-Path $evidence 'installed')
+        if ($LASTEXITCODE) { throw 'Installed Pack ZIP extraction failed.' }
+    } else {
+        $p = Start-Process -FilePath $exe -PassThru
+        try {
+            $null = $p.Handle
+            $hwnd = Wait-Window $p
+            if ($p.MainWindowTitle -cne 'native. / Run') { throw 'Installed Run did not open its standalone window.' }
+            Capture $hwnd '02-installed-run'
+        } finally {
+            if (!$p.HasExited -and !($p.CloseMainWindow() -and $p.WaitForExit(6000))) { $p.Kill() }
+            $p.Dispose()
+        }
+    }
+    Remove-App '/silent'
+    Assert-Profile
+    # Fresh Preview uses the same identities/aliases and must not reset retained data.
+    Invoke-Setup $Setup @('/VERYSILENT', ('"/DIR=' + $dir + '"'))
+    Assert-Install $f.New $expected
+    Remove-App '/S'
+    Assert-Profile
+    Write-Host "$($f.Name) $($f.Old) -> $($f.New) Preview: preserved appearance choice, profile, data, ARP, shortcut and custom location. Installed operation and removal passed."
+} finally {
+    if ($recheck) {
+        $receipt = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+        if ($receipt -and $receipt.InstallLocation -eq $dir -and
+            $receipt.DisplayVersion -in @($f.Old, $f.New) -and
+            $receipt.UninstallString -eq ('"' + $remove + '"') -and (Test-Path -LiteralPath $remove)) {
+            try {
+                Assert-Footer $remove
+                Invoke-Setup $remove @('/silent')
+            } catch { Write-Warning "Owned recheck uninstall failed: $($_.Exception.Message)" }
+        }
+        if (Test-Path -LiteralPath $sdkLog) {
+            Copy-Item -LiteralPath $sdkLog -Destination (Join-Path $evidence 'native-pack-setup.log')
+        }
+        if (!(Test-Path -LiteralPath $key) -and !(Test-Path -LiteralPath $exe)) {
+            Remove-Item -LiteralPath $work.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $env:LOCALAPPDATA = $originalLocalAppData
     }
 }
-Remove-App '/silent'
-Assert-Profile
-# Fresh Preview uses the same identities/aliases and must not reset retained data.
-Invoke-Setup $Setup @('/VERYSILENT', ('"/DIR=' + $dir + '"'))
-Assert-Install $f.New $expected
-Remove-App '/S'
-Assert-Profile
-Write-Host "$($f.Name) $($f.Old) -> $($f.New) Preview: preserved appearance choice, profile, data, ARP, shortcut and custom location. Installed operation and removal passed."
