@@ -108,6 +108,17 @@ def measure_windows(path):
     return mod.measure
 
 
+def valid_job_observation(raw, expected_processes):
+    if type(raw['job_total_processes']) is not int or raw['job_total_processes'] not in (1, 2):
+        return 'unexpected total processes in isolated Job'
+    for key in ('wall_ms','cpu_ms','peak_ws_kib'):
+        if type(raw[key]) not in (float, int) or not math.isfinite(raw[key]) or raw[key] <= 0:
+            return f'invalid {key} in isolated Job'
+    if expected_processes is not None and raw['job_total_processes'] != expected_processes:
+        return 'Job process count differs across the paired arms'
+    return None
+
+
 def med(values):
     return statistics.median(values)
 
@@ -179,8 +190,8 @@ def main():
               'stock_fast_options':STOCK_FAST, 'stock_normal_options':STOCK_NORMAL,
               'matched_1t_options':(PARAMS,'-mmt=1','-mf=off','-mqs=off','-ms=128f4m'),
               'auto_filter_control': 'identical to matched 4m/1t except -mf=on; changes filter eligibility and may alter grouping',
-              'memory_scope':'owned single process OS peak working set supplement and 5ms live samples; no peak private bytes claim',
-              'timing_scope':'warm NTFS CLI create, user+kernel CPU; probe phase durations are separate and exclude verification; no installed-app claim'}
+              'memory_scope':'peak sampled sum of live working sets in the owned Job, not root-only or peak private; short-lived processes can be missed and shared pages double-counted',
+              'timing_scope':'warm NTFS CLI create, whole owned Job lifetime user+kernel CPU including exited processes; match Job process count across all arms of each corpus; no installed-app claim'}
     a.output.parent.mkdir(parents=True,exist_ok=True)
     save = lambda: a.output.write_text(json.dumps(report,indent=2,ensure_ascii=True)+'\n',encoding='utf-8')
     try:
@@ -191,7 +202,7 @@ def main():
                 fixture(scenario,fixture_root,a.source,pe,a.smoke)
                 golden={f'dataset/{k}':v for k,v in manifest(fixture_root).items()}
                 rec={'entries':len(golden),'input_bytes':sum(v[0] for v in golden.values()),'fixture_manifest_sha256':hashlib.sha256(json.dumps(golden,sort_keys=True).encode()).hexdigest(),
-                     'rows':[],'phase_runs':{},'layout':{}}
+                     'rows':[],'job_observations':[],'job_total_processes':None,'status':'running','phase_runs':{},'layout':{}}
                 report['datasets'][scenario]=rec; save()
                 base=['a','-t7z','-y','-bd','-bso0','-bsp0']
                 archive=cwd/'pack-policy.7z'
@@ -212,13 +223,25 @@ def main():
                     start=pair % len(keys)
                     order=keys[start:]+keys[:start]
                     if pair%2: order.reverse()
+                    pending=[]
                     for key in order:
                         archive.unlink(missing_ok=True)
                         cmd=[str(x) for x in commands[key]]
                         if pair and job:
                             wall, rss, cpu, processes=job(cmd,measure_cwd)
-                            if processes!=1 or rss<=0 or cpu<=0 or not math.isfinite(wall):
-                                raise RuntimeError('invalid single-process Job counters')
+                            raw={'pair':pair,'case':key,'wall_ms':wall,'cpu_ms':cpu,
+                                 'peak_ws_kib':rss,'job_total_processes':processes,'status':'unverified'}
+                            rec['job_observations'].append(raw)
+                            problem=valid_job_observation(raw,rec['job_total_processes'])
+                            if problem:
+                                for metric in ('wall_ms','cpu_ms','peak_ws_kib'):
+                                    if isinstance(raw[metric],float) and not math.isfinite(raw[metric]):
+                                        raw[metric]=repr(raw[metric]) # diagnostic remains strict JSON
+                                raw.update(status='rejected',reason=problem)
+                                rec['status']='invalid'
+                                save()
+                                raise RuntimeError(f'{scenario}/{key}/pair {pair}: {problem}: {raw}')
+                            rec['job_total_processes']=processes
                         else:
                             details=run(cmd,measure_cwd)
                             if key.startswith('pack-probe'):
@@ -233,19 +256,29 @@ def main():
                             if key.startswith('pack-probe') and rec['phase_runs'][key]['blocks'] != row['reported_block_count']:
                                 raise RuntimeError('phase did not create its claimed block count')
                         else:
-                            rec['rows'].append({'pair':pair,'case':key,'wall_ms':wall,'cpu_ms':cpu,'peak_ws_kib':rss,**row})
+                            raw['status']='decoded'
+                            pending.append((raw,row))
                     for block in (4,16) if scenario != 'large-single' else ():
                         profiles=[v for k,v in rec['layout'].items() if k.startswith(f'pack-probe-{block}m-')]
                         if len({v['archive_sha256'] for v in profiles}) != 1:
                             raise RuntimeError('the fixed-block probe changed bytes by feed or worker count')
+                    # No partial or unverified paired rows enter a summary. Full Job observations
+                    # remain visible separately, including rejected or incomplete rounds.
+                    for sample,result in pending:
+                        sample['status']='accepted'
+                        rec['rows'].append({**sample,**result})
                     save()
                 if rec['rows']:
                     rec['summary']=summarize(rec['rows'],'7zip-26.06-fast-4t')
                     rec['against_normal']=summarize(rec['rows'],'7zip-26.06-normal-4t')
                 archive.unlink(missing_ok=True)
+                rec['status']='smoke_verified' if a.smoke else 'discovery_verified'
                 save()
     except Exception as error:
-        report['failure']=str(error); save(); raise
+        report['failure']=str(error)
+        for record in report['datasets'].values():
+            if record['status']=='running': record['status']='invalid'
+        save(); raise
     print('Official 7-Zip decoded all requested fixtures byte-for-byte; see the result for phases and measurement scope.')
 
 

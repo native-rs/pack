@@ -17,11 +17,12 @@ jobs:
         shell: pwsh
     env:
       PACK_BASE: 8c0bfa152080b281551ffb369e539078bc5d42b2
-      QA_PARENT: 6625bbdc7ca411b487f61d269c4cb377c6ffa605
+      QA_PARENT: c7f3d7ba6692247ef1df9014bf24423430e2762e
+      QA_ORIGINAL: 6625bbdc7ca411b487f61d269c4cb377c6ffa605
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -35,12 +36,15 @@ jobs:
       - name: Confirm immutable baseline and QA-only file changes
         run: |
           $parents = (git show -s --format=%P HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $parents -cne $env:QA_PARENT) { throw 'Expected one reader-bootstrap fix on the exact QA commit.' }
-          $qaBase = (git show -s --format=%P $env:QA_PARENT).Trim()
+          if ($LASTEXITCODE -ne 0 -or $parents -cne $env:QA_PARENT) { throw 'Expected one Job-scope follow-up on the exact QA commit.' }
+          $original = (git show -s --format=%P $env:QA_PARENT).Trim()
+          if ($LASTEXITCODE -ne 0 -or $original -cne $env:QA_ORIGINAL) { throw 'Previous verified fix ancestry changed' }
+          $qaBase = (git show -s --format=%P $env:QA_ORIGINAL).Trim()
           if ($LASTEXITCODE -ne 0 -or $qaBase -cne $env:PACK_BASE) { throw 'QA baseline changed' }
           $fix = @(git diff --name-only --no-renames $env:QA_PARENT HEAD)
-          if ($LASTEXITCODE -ne 0 -or $fix.Count -ne 1 -or $fix[0] -cne '.github/workflows/qa-7z-block-policy.yml') {
-            throw 'Reader-bootstrap follow-up may only change this workflow.'
+          $fixAllowed = @('.github/workflows/qa-7z-block-policy.yml','docs/qa/pack-7z-block-policy.md','scripts/qa/measure_7z_block_policy.py')
+          if ($LASTEXITCODE -ne 0 -or $null -ne (Compare-Object $fixAllowed $fix -CaseSensitive)) {
+            throw 'Job-scope follow-up may only change the existing QA runner and its scope documentation.'
           }
           $ref = (git -C reference rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $ref -cne $env:PACK_BASE) { throw 'Wrong released reference' }
