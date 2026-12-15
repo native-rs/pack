@@ -12,6 +12,10 @@ pub enum Sort {
     Size,
 }
 
+pub fn normalized_query(query: &str) -> String {
+    query.trim().replace('\\', "/").to_lowercase()
+}
+
 #[derive(Debug)]
 pub struct Node {
     pub id: Id,
@@ -74,7 +78,20 @@ impl ArchiveView {
                 }
             }
         }
+        // The archive index is built on the open worker. Normal folder
+        // navigation should borrow this order, never sort on the UI thread.
+        for parent in 0..view.nodes.len() {
+            if view.nodes[parent].children.len() > 1 {
+                let mut children = std::mem::take(&mut view.nodes[parent].children);
+                view.sort_items(&mut children, Sort::Name, false);
+                view.nodes[parent].children = children;
+            }
+        }
         view
+    }
+
+    pub fn children(&self, folder: Id) -> &[Id] {
+        self.node(folder).map_or(&[], |node| &node.children)
     }
 
     fn push(&mut self, parent: Id, name: &str, size: u64, is_dir: bool) -> Id {
@@ -137,30 +154,42 @@ impl ArchiveView {
         Some(parts.join("/"))
     }
 
-    pub fn items(&self, folder: Id, query: &str, sort: Sort, descending: bool) -> Vec<Id> {
-        let Some(node) = self.node(folder).filter(|node| node.is_dir) else {
-            return Vec::new();
-        };
-        let query = query.trim().replace('\\', "/").to_lowercase();
+    pub fn rows_for(
+        &self,
+        folder: Id,
+        normalized: &str,
+        sort: Sort,
+        descending: bool,
+        mut superseded: impl FnMut() -> bool,
+    ) -> Option<Vec<Id>> {
+        if superseded() {
+            return None;
+        }
+        let children = self.children(folder);
         let mut ids = Vec::new();
-        if query.is_empty() {
-            ids.extend_from_slice(&node.children);
+        if normalized.is_empty() {
+            ids.extend_from_slice(children);
         } else {
             // Search relative paths in one buffer, without recursive calls.
             let mut path = String::new();
-            let mut stack = vec![(node.children.iter(), 0, false)];
+            let mut stack = vec![(children.iter(), 0, false)];
+            let mut visited = 0usize;
             while let Some((children, path_len, ancestor_match)) = stack.last_mut() {
                 let Some(&id) = children.next() else {
                     stack.pop();
                     continue;
                 };
+                visited += 1;
+                if visited.is_multiple_of(256) && superseded() {
+                    return None;
+                }
                 path.truncate(*path_len);
                 if !path.is_empty() {
                     path.push('/');
                 }
                 let child = &self.nodes[id];
                 path.push_str(&child.name_key);
-                let matches = *ancestor_match || path.contains(&query);
+                let matches = *ancestor_match || path.contains(normalized);
                 if matches {
                     ids.push(id);
                 }
@@ -169,15 +198,27 @@ impl ArchiveView {
                 }
             }
         }
-        ids.sort_by(|&a, &b| {
+        if superseded() {
+            return None;
+        }
+        if !(normalized.is_empty() && sort == Sort::Name && !descending) {
+            self.sort_items(&mut ids, sort, descending);
+        }
+        (!superseded()).then_some(ids)
+    }
+
+    fn sort_items(&self, ids: &mut [Id], sort: Sort, descending: bool) {
+        // Id is an explicit total-order tie break, so unstable sort preserves
+        // equal-name duplicate order without allocating a stable sort buffer.
+        ids.sort_unstable_by(|&a, &b| {
             let (a, b) = (&self.nodes[a], &self.nodes[b]);
             b.is_dir.cmp(&a.is_dir).then_with(|| {
+                let by_name = || a.name_key.cmp(&b.name_key);
                 let ordering = match sort {
-                    Sort::Name => a.name_key.cmp(&b.name_key),
-                    Sort::Type => a.extension.cmp(&b.extension),
-                    Sort::Size => a.size.cmp(&b.size),
-                }
-                .then_with(|| a.name_key.cmp(&b.name_key));
+                    Sort::Name => by_name(),
+                    Sort::Type => a.extension.cmp(&b.extension).then_with(by_name),
+                    Sort::Size => a.size.cmp(&b.size).then_with(by_name),
+                };
                 (if descending {
                     ordering.reverse()
                 } else {
@@ -186,7 +227,12 @@ impl ArchiveView {
                 .then_with(|| a.id.cmp(&b.id))
             })
         });
-        ids
+    }
+
+    #[cfg(test)]
+    fn items(&self, folder: Id, query: &str, sort: Sort, descending: bool) -> Vec<Id> {
+        self.rows_for(folder, &normalized_query(query), sort, descending, || false)
+            .unwrap()
     }
 }
 
@@ -261,5 +307,35 @@ mod tests {
         assert_eq!(view.items(dirs[1], "", Sort::Name, false).len(), 10_000);
         let leaf = view.items(ROOT, "leaf", Sort::Name, false)[0];
         assert_eq!(view.crumbs(view.node(leaf).unwrap().parent).len(), 4_000);
+    }
+    #[test]
+    fn large_rows_borrow_order_and_old_queries_stop_on_request() {
+        let data = (0..40_000u64)
+            .rev()
+            .map(|n| entry(&format!("{n:05}-archive-report.txt"), n % 15, false))
+            .collect();
+        let view = ArchiveView::new(data);
+        let root = view.children(ROOT);
+        assert_eq!(root.len(), 40_000);
+        assert_eq!(view.node(root[0]).unwrap().name, "00000-archive-report.txt");
+        assert_eq!(
+            view.node(root[39_999]).unwrap().name,
+            "39999-archive-report.txt"
+        );
+        assert_eq!(root.as_ptr(), view.children(ROOT).as_ptr());
+
+        let mut checks = 0;
+        assert!(
+            view.rows_for(ROOT, "archive", Sort::Name, false, || {
+                checks += 1;
+                checks >= 2
+            })
+            .is_none()
+        );
+        assert_eq!(checks, 2);
+        let selected = view.items(ROOT, "39999", Sort::Size, true);
+        assert_eq!(selected, [root[39_999]]);
+        let reversed = view.items(ROOT, "", Sort::Name, true);
+        assert!(root.iter().rev().eq(&reversed));
     }
 }

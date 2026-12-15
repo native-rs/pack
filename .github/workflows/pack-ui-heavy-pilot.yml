@@ -1,0 +1,44 @@
+name: Pack 40k desktop pilot
+on:
+  push:
+    branches: [pack/ui-heavy-pilot]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/pack/ui-heavy-pilot'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: 4eb0561278eed229d11baac4b7ba7ae0ff4d8b3a
+          path: .ui-baseline
+          persist-credentials: false
+      - name: Build both identical release profiles
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'pack-ui-target'
+          $bins = New-Item -ItemType Directory -Path 'ui-bins'
+          foreach ($variant in @(@{Name='baseline'; Manifest='.ui-baseline/Cargo.toml'},@{Name='candidate'; Manifest='Cargo.toml'})) {
+            & cargo build --locked --release --manifest-path $variant.Manifest -p pack-desktop
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build $($variant.Name)." }
+            $source = Join-Path $env:CARGO_TARGET_DIR 'release/pack-desktop.exe'
+            Copy-Item -LiteralPath $source -Destination (Join-Path $bins.FullName "$($variant.Name).exe")
+          }
+      - name: Check real scroll, keyboard, search and resources over one 40k ZIP
+        shell: pwsh
+        run: ./scripts/check-heavy-desktop.ps1 -Baseline ui-bins/baseline.exe -Candidate ui-bins/candidate.exe -Evidence ui-evidence
+        timeout-minutes: 9
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pack-40000-desktop-evidence
+          path: ui-evidence/
+          retention-days: 7
+          if-no-files-found: warn

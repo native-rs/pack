@@ -21,7 +21,7 @@ mod archive_view;
 #[path = "text_input.rs"]
 mod text_input;
 
-use archive_view::{ArchiveView, Id, ROOT, Sort};
+use archive_view::{ArchiveView, Id, ROOT, Sort, normalized_query};
 use text_input::{InputEvent, InputState};
 
 macro_rules! glyph {
@@ -175,8 +175,22 @@ struct Draft {
 }
 struct Document {
     path: PathBuf,
-    archive: ArchiveView,
+    archive: Arc<ArchiveView>,
     encrypted_zip: bool,
+}
+
+enum VisibleRows {
+    Natural,
+    Pending,
+    Computed(Vec<Id>),
+}
+
+struct ListingRequest {
+    archive: Arc<ArchiveView>,
+    folder: Id,
+    normalized: String,
+    sort: Sort,
+    desc: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -207,13 +221,16 @@ struct PackWindow {
     document: Option<Document>,
     folder: Id,
     back: Vec<Id>,
-    visible: Vec<Id>,
+    visible: VisibleRows,
+    listing: Option<Arc<AtomicBool>>,
+    queued_listing: Option<ListingRequest>,
     selected: Option<usize>,
     sort: Sort,
     desc: bool,
     rows_scroll: UniformListScrollHandle,
     query: Entity<InputState>,
     query_text: String,
+    query_normal: String,
     name: Entity<InputState>,
     _subscription: Subscription,
     _name_subscription: Subscription,
@@ -241,13 +258,23 @@ impl PackWindow {
     fn new(initial: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new("Найти в архиве", cx));
         let name = cx.new(|cx| InputState::new("Имя архива", cx));
-        let subscription = cx.subscribe(&query, |this: &mut Self, q, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.query_text = q.read(cx).value().to_string();
-                this.rebuild();
-                cx.notify();
-            }
-        });
+        let subscription = cx.subscribe_in(
+            &query,
+            window,
+            |this: &mut Self, q, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let incoming = q.read(cx).value().to_string();
+                    let normalized = normalized_query(&incoming);
+                    let changed = this.query_normal != normalized;
+                    this.query_text = incoming;
+                    this.query_normal = normalized;
+                    if changed {
+                        this.rebuild(window, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        );
         let name_subscription = cx.subscribe_in(
             &name,
             window,
@@ -265,13 +292,16 @@ impl PackWindow {
             document: None,
             folder: ROOT,
             back: Vec::new(),
-            visible: Vec::new(),
+            visible: VisibleRows::Natural,
+            listing: None,
+            queued_listing: None,
             selected: None,
             sort: Sort::Name,
             desc: false,
             rows_scroll: UniformListScrollHandle::new(),
             query,
             query_text: String::new(),
+            query_normal: String::new(),
             name,
             _subscription: subscription,
             _name_subscription: name_subscription,
@@ -305,20 +335,80 @@ impl PackWindow {
     fn busy(&self) -> bool {
         self.job.is_some() || self.picking
     }
-    fn rebuild(&mut self) {
-        self.visible = self
-            .document
-            .as_ref()
-            .map(|d| {
-                d.archive
-                    .items(self.folder, &self.query_text, self.sort, self.desc)
-            })
-            .unwrap_or_default();
+    fn visible(&self) -> &[Id] {
+        match &self.visible {
+            VisibleRows::Natural => self
+                .document
+                .as_ref()
+                .map_or(&[], |d| d.archive.children(self.folder)),
+            VisibleRows::Pending => &[],
+            VisibleRows::Computed(rows) => rows,
+        }
+    }
+
+    fn rebuild(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if let Some(token) = &self.listing {
+            token.store(true, Ordering::Relaxed);
+        }
         self.selected = None;
         self.rows_scroll = UniformListScrollHandle::new();
+        self.queued_listing = None;
+        self.visible = VisibleRows::Natural;
+        if (!self.query_normal.is_empty() || self.sort != Sort::Name || self.desc)
+            && let Some(document) = &self.document
+        {
+            self.visible = VisibleRows::Pending;
+            self.queued_listing = Some(ListingRequest {
+                archive: document.archive.clone(),
+                folder: self.folder,
+                normalized: self.query_normal.clone(),
+                sort: self.sort,
+                desc: self.desc,
+            });
+            self.start_listing(w, cx);
+        }
     }
+
+    fn start_listing(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if self.listing.is_some() {
+            return;
+        }
+        let Some(request) = self.queued_listing.take() else {
+            return;
+        };
+        let token = Arc::new(AtomicBool::new(false));
+        self.listing = Some(token.clone());
+        let check = token.clone();
+        let task = cx.background_spawn(async move {
+            request.archive.rows_for(
+                request.folder,
+                &request.normalized,
+                request.sort,
+                request.desc,
+                || check.load(Ordering::Relaxed),
+            )
+        });
+        cx.spawn_in(w, async move |entity, cx| {
+            let rows = task.await;
+            let _ = entity.update_in(cx, |this, w, cx| {
+                this.listing = None;
+                if !token.load(Ordering::Relaxed)
+                    && let Some(rows) = rows
+                {
+                    this.visible = VisibleRows::Computed(rows);
+                    cx.notify();
+                }
+                // At most one unfinished computation and one latest request.
+                // Discard all intermediate spelling/sort states.
+                this.start_listing(w, cx);
+            });
+        })
+        .detach();
+    }
+
     fn clear_query(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.query_text.clear();
+        self.query_normal.clear();
         self.query.update(cx, |q, cx| q.set_value("", window, cx));
     }
     fn navigate(&mut self, id: Id, record: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -331,7 +421,7 @@ impl PackWindow {
         }
         self.folder = id;
         self.clear_query(w, cx);
-        self.rebuild();
+        self.rebuild(w, cx);
         self.list_focus.focus(w, cx);
     }
     fn message(&mut self, tone: Tone, title: &'static str, detail: String, path: Option<PathBuf>) {
@@ -498,7 +588,11 @@ impl PackWindow {
         let input = path.clone();
         let task = cx.background_spawn(async move {
             let listing = inspect(&input, || token.load(Ordering::Relaxed))?;
-            Ok::<_, io::Error>((ArchiveView::new(listing.entries), listing.encrypted_zip))
+            let archive = Arc::new(ArchiveView::new(listing.entries));
+            if token.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok::<_, io::Error>((archive, listing.encrypted_zip))
         });
         cx.spawn_in(w, async move |entity, cx| {
             let result = task.await;
@@ -517,7 +611,7 @@ impl PackWindow {
                         this.folder = ROOT;
                         this.back.clear();
                         this.clear_query(w, cx);
-                        this.rebuild();
+                        this.rebuild(w, cx);
                         if encrypted_zip {
                             this.message(
                                 Tone::Caution,
@@ -794,7 +888,7 @@ impl PackWindow {
                 self.folder = ROOT;
                 self.back.clear();
                 self.clear_query(w, cx);
-                self.rebuild();
+                self.rebuild(w, cx);
                 self.open_focus.focus(w, cx);
             }
             Cmd::ShowFormats => {
@@ -835,7 +929,7 @@ impl PackWindow {
             Cmd::Sort(sort) => {
                 self.desc = self.sort == sort && !self.desc;
                 self.sort = sort;
-                self.rebuild();
+                self.rebuild(w, cx);
             }
             Cmd::CopyPath => {
                 if let Some(document) = &self.document {
@@ -863,7 +957,7 @@ impl PackWindow {
             }
             if self.query.focus_handle(cx).is_focused(w) && !self.query_text.is_empty() {
                 self.clear_query(w, cx);
-                self.rebuild();
+                self.rebuild(w, cx);
                 cx.notify();
                 return;
             }
@@ -959,16 +1053,16 @@ impl PackWindow {
             self.act(Cmd::Up, w, cx);
             return;
         }
-        if self.list_focus.is_focused(w) && !self.visible.is_empty() {
+        if self.list_focus.is_focused(w) && !self.visible().is_empty() {
             match k {
                 "backspace" => self.act(Cmd::Up, w, cx),
                 "enter" => {
-                    if let Some(id) = self.selected.and_then(|i| self.visible.get(i)).copied() {
+                    if let Some(id) = self.selected.and_then(|i| self.visible().get(i)).copied() {
                         self.activate_row(id, w, cx);
                     }
                 }
                 "up" | "down" | "home" | "end" => {
-                    let last = self.visible.len() - 1;
+                    let last = self.visible().len() - 1;
                     let next = match k {
                         "home" => 0,
                         "end" => last,
@@ -1004,6 +1098,9 @@ impl PackWindow {
 impl Drop for PackWindow {
     fn drop(&mut self) {
         self.cancel();
+        if let Some(token) = &self.listing {
+            token.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1495,7 +1592,7 @@ impl PackWindow {
         };
         range
             .filter_map(|index| {
-                let id = *self.visible.get(index)?;
+                let id = *self.visible().get(index)?;
                 let n = d.archive.node(id)?;
                 let selected = self.selected == Some(index);
                 let sub = (!self.query_text.is_empty() && n.parent != self.folder)
@@ -1565,6 +1662,9 @@ impl PackWindow {
                                 }),
                         )
                         .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                            if this.visible().get(index) != Some(&id) {
+                                return;
+                            }
                             this.selected = Some(index);
                             this.list_focus.focus(w, cx);
                             if event.click_count() > 1 {
@@ -1640,21 +1740,27 @@ impl PackWindow {
                 .flex_1()
                 .min_h_0()
                 .track_focus(&self.list_focus)
-                .when(self.visible.is_empty(), |d| {
+                .when(self.visible().is_empty(), |d| {
                     d.items_center()
                         .justify_center()
                         .text_color(gpui_rgb(c.muted))
-                        .child(if self.query_text.is_empty() {
+                        .child(if matches!(self.visible, VisibleRows::Pending) {
+                            if self.query_normal.is_empty() {
+                                "Сортируем список…"
+                            } else {
+                                "Ищем в архиве…"
+                            }
+                        } else if self.query_normal.is_empty() {
                             "В этой папке нет файлов"
                         } else {
                             "Ничего не найдено"
                         })
                 })
-                .when(!self.visible.is_empty(), |d| {
+                .when(!self.visible().is_empty(), |d| {
                     d.child(
                         uniform_list(
                             "archive-entries",
-                            self.visible.len(),
+                            self.visible().len(),
                             cx.processor(move |this, range, _, cx| this.rows(range, t, cx)),
                         )
                         .w_full()
@@ -1677,7 +1783,7 @@ impl PackWindow {
             .text_color(gpui_rgb(c.muted))
             .text_size(px(12.));
         if let Some(d) = &self.document {
-            let n = self.visible.len();
+            let n = self.visible().len();
             let label = match (n % 10, n % 100) {
                 (_, 11..=14) => "объектов",
                 (1, _) => "объект",
@@ -1685,7 +1791,11 @@ impl PackWindow {
                 _ => "объектов",
             };
             bar = bar
-                .child(format!("{n} {label}"))
+                .child(if matches!(self.visible, VisibleRows::Pending) {
+                    "Обновляем список…".into()
+                } else {
+                    format!("{n} {label}")
+                })
                 .child(div().w(px(1.)).h(px(12.)).bg(gpui_rgb(c.edge)))
                 .child(Format::from_path(&d.path).map_or("ZIP", Format::label))
                 .child(div().flex_1())
