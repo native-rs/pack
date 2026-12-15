@@ -49,7 +49,8 @@ function Measure-Create([string]$Variant, [int]$Pair, [string]$Archive, [string]
             } catch [InvalidOperationException] { if (!$proc.HasExited) { throw } }
         }
         $clock.Stop()
-        $copy.GetAwaiter().GetResult()
+        # Task's completion value is an implementation detail, not a sample row.
+        $null = $copy.GetAwaiter().GetResult()
         if ($proc.ExitCode -ne 0) { throw "$Variant failed: exit $($proc.ExitCode)" }
         $cpu = $proc.TotalProcessorTime.TotalMilliseconds
         if (!$samples -or $private -le 0 -or $working -le 0 -or $cpu -le 0) {
@@ -61,6 +62,26 @@ function Measure-Create([string]$Variant, [int]$Pair, [string]$Archive, [string]
             max_private_sampled_bytes=$private; memory_samples=$samples
         }
     } finally { if (!$proc.HasExited) { $proc.Kill() }; $proc.Dispose() }
+}
+function Assert-Measurement([object[]]$Rows,[string]$Variant,[int]$Pair) {
+    if ($Rows.Count -ne 1 -or $Rows[0] -isnot [pscustomobject]) {
+        throw "$Variant pair $Pair must emit one measurement object, not $($Rows.Count) outputs"
+    }
+    $row = $Rows[0]
+    $required = @('variant','pair','duration_ms','cpu_ms','peak_ws_sampled_bytes','max_private_sampled_bytes','memory_samples')
+    if (Compare-Object @($required | Sort-Object) @($row.PSObject.Properties.Name | Sort-Object)) {
+        throw "$Variant pair $Pair measurement schema differs"
+    }
+    if ($row.variant -isnot [string] -or $row.variant -cne $Variant -or
+        $row.pair -isnot [int] -or $row.pair -ne $Pair -or
+        $row.duration_ms -isnot [double] -or ![double]::IsFinite($row.duration_ms) -or $row.duration_ms -le 0 -or
+        $row.cpu_ms -isnot [double] -or ![double]::IsFinite($row.cpu_ms) -or $row.cpu_ms -le 0 -or
+        $row.peak_ws_sampled_bytes -isnot [long] -or $row.peak_ws_sampled_bytes -le 0 -or
+        $row.max_private_sampled_bytes -isnot [long] -or $row.max_private_sampled_bytes -le 0 -or
+        $row.memory_samples -isnot [int] -or $row.memory_samples -le 0) {
+        throw "$Variant pair $Pair has invalid measurement types or values"
+    }
+    return $row
 }
 function Verify-Decoded([string]$Source, [string]$Output) {
     $json = @(python $fixtureTool verify $Source $Output)
@@ -112,7 +133,7 @@ try {
             $order = if ($i % 2) { 'baseline','candidate' } else { 'candidate','baseline' }
             foreach ($variant in $order) {
                 $archive = Join-Path $scenario "$variant-$i.7z"
-                $sample = Measure-Create $variant $i $archive $source
+                $sample = Assert-Measurement @(Measure-Create $variant $i $archive $source) $variant $i
                 $hash = Sha $archive
                 if (!$knownHash) { $knownHash = $hash; $record.archive_bytes = (Get-Item -LiteralPath $archive).Length }
                 if ($hash -cne $knownHash) { throw "$case archive bytes changed in pair ${i}: $variant" }
@@ -142,8 +163,11 @@ try {
         $record.paired_candidate_minus_baseline = @{}
         $record.wins = @{}
         $record.p95 = @{}
-        $refs = @($samples | Where-Object variant -ceq 'baseline')
-        $cands = @($samples | Where-Object variant -ceq 'candidate')
+        $refs = @($samples | Where-Object { $_.variant -ceq 'baseline' })
+        $cands = @($samples | Where-Object { $_.variant -ceq 'candidate' })
+        if ($samples.Count -ne (2 * $pairCount) -or $refs.Count -ne $pairCount -or $cands.Count -ne $pairCount) {
+            throw "Expected $pairCount measured pairs, found $($refs.Count) baseline and $($cands.Count) candidate rows"
+        }
         foreach ($metric in 'duration_ms','cpu_ms','peak_ws_sampled_bytes','max_private_sampled_bytes') {
             $record.medians[$metric] = @{ baseline=(Median @($refs.$metric)); candidate=(Median @($cands.$metric)) }
             $p95index = [int][Math]::Ceiling(.95 * $pairCount) - 1
@@ -153,7 +177,7 @@ try {
             }
             $deltas = @(
                 for ($i=0; $i -lt $pairCount; $i++) {
-                    if ($cands[$i].pair -ne $refs[$i].pair) { throw 'Different trial pairs' }
+                    if ($cands[$i].pair -ne ($i + 1) -or $refs[$i].pair -ne ($i + 1)) { throw 'Unexpected trial pair ordering' }
                     $cands[$i].$metric - $refs[$i].$metric
                 }
             )
