@@ -279,7 +279,7 @@ fn plain_tar_keeps_header_alignment_and_checks_the_end_marker() -> io::Result<()
         )?;
     }
     let archive = dir.path().join("out.tar");
-    let stats = create(&[input.clone()], &archive, || false, |_| {})?;
+    let stats = create(std::slice::from_ref(&input), &archive, || false, |_| {})?;
     let output = dir.path().join("unpacked");
     let extracted = extract(&archive, &output, || false, |_| {})?;
     assert_eq!(stats, extracted);

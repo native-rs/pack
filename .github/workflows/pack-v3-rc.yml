@@ -42,7 +42,7 @@ jobs:
               'src/tar_io.rs' = '64cecb0aaac35c08d5f2c5e2a644c13d05d3db82'
               'src/zip_input.rs' = 'ac5c36dc43410fed17fad7aa4dafc7fe192b109e'
               'tests/archives.rs' = 'f8a51dda438621c0c4493b9076b4bd872d83cd97'
-              'tests/formats.rs' = 'f2461bf224a8f3045aa66f9f97c443251daf23ae'
+              'tests/formats.rs' = '244b73d2c166b36b69bb1608e37d26cf6aa662d6'
           }
           $allowed = @($src.Keys) + @('.github/workflows/pack-v3-rc.yml','scripts/check-v3-rc-pack.ps1','scripts/check-combined-compatibility.py')
           $actual = @(git diff --name-only $env:APPROVED_UI HEAD)
@@ -88,7 +88,8 @@ jobs:
               @{Options=@('--bin','native-pack'); Name='cli'; Count=3},
               @{Options=@('--test','archives'); Name='archives'; Count=10},
               @{Options=@('--test','desktop_semantics'); Name='desktop_semantics'; Count=2},
-              @{Options=@('--test','formats'); Name='formats'; Count=10}
+              @{Options=@('--test','formats'); Name='formats'; Count=10},
+              @{Options=@('--test','seven_performance_paths'); Name='seven_performance_paths'; Count=1}
           )) {
               "=== $($suite.Name) ($($suite.Count) expected) ===" | Tee-Object -FilePath $rustLog -Append
               $options = $suite.Options
@@ -160,7 +161,7 @@ jobs:
           } finally { $packer.Dispose() }
           if (!(Test-Path -LiteralPath $asset -PathType Leaf) -or !(Get-Item -LiteralPath $asset).Length) { throw 'No installer produced.' }
           [ordered]@{
-              checkout=$env:GITHUB_SHA; approved_ui=$env:APPROVED_UI; reviewed_product_tree='c6add91679d07001d9c7411840210f8a8fa1097c'
+              checkout=$env:GITHUB_SHA; approved_ui=$env:APPROVED_UI; reviewed_product_tree='cda34a7d9a5dcdbf0622f77cb63ee0872dae8ab9'
               sdk_rev=$env:NATIVE_SETUP_REV
               pack_exe_sha256=(Get-FileHash -LiteralPath (Join-Path $stage 'Pack.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
               setup_sha256=(Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
