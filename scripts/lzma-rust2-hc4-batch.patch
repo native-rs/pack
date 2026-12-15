@@ -1,0 +1,71 @@
+--- a/src/lz/hc4.rs
++++ b/src/lz/hc4.rs
+@@ -190,13 +190,65 @@
+     }
+ 
+     fn skip(&mut self, encoder: &mut LzEncoderData, mut len: usize) {
+-        while len > 0 {
+-            len -= 1;
+-            if self.move_pos(encoder) != 0 {
++        if len <= 4 {
++            while len > 0 {
++                len -= 1;
++                if self.move_pos(encoder) != 0 {
++                    self.hash.calc_hashes(encoder.read_buffer());
++                    self.chain[self.cyclic_pos as usize] = self.hash.get_hash4_pos();
++                    self.hash.update_tables(self.lz_pos);
++                }
++            }
++            return;
++        }
++
++        // Batch position advances between limits, as in Igor Pavlov's public-domain
++        // LZMA SDK 26.06, C/LzFind.c (HC_SKIP_HEADER / Hc4_MatchFinder_Skip).
++        // Unlike the C implementation, preserve Rust's hash, pending bytes, and exact
++        // normalization threshold and leave all accesses checked.
++        let mut available = (encoder.write_pos - encoder.read_pos - 4).max(0) as usize;
++        while len != 0 && available != 0 {
++            let cycle_next = (self.cyclic_pos + 1) as usize;
++            let cycle_start = if cycle_next == self.cyclic_size as usize {
++                0
++            } else {
++                cycle_next
++            };
++            let before_norm = (i32::MAX - self.lz_pos - 1) as usize;
++            let batch = len
++                .min(available)
++                .min(self.cyclic_size as usize - cycle_start)
++                .min(before_norm);
++            if batch == 0 {
++                // Reuse the scalar transition for dictionary position normalization.
++                debug_assert_eq!(before_norm, 0);
++                let avail = self.move_pos(encoder);
++                debug_assert!(avail >= 4);
+                 self.hash.calc_hashes(encoder.read_buffer());
+                 self.chain[self.cyclic_pos as usize] = self.hash.get_hash4_pos();
+                 self.hash.update_tables(self.lz_pos);
++                len -= 1;
++                available -= 1;
++                continue;
++            }
++            let start = (encoder.read_pos + 1) as usize;
++            let positions = &mut self.chain[cycle_start..cycle_start + batch];
++            let windows = encoder.buf[start..start + batch + 3].windows(4);
++            let lz_start = self.lz_pos + 1;
++            for ((slot, bytes), pos) in positions.iter_mut().zip(windows).zip(lz_start..) {
++                self.hash.calc_hashes(bytes);
++                *slot = self.hash.get_hash4_pos();
++                self.hash.update_tables(pos);
+             }
++            self.cyclic_pos = (cycle_start + batch - 1) as i32;
++            self.lz_pos += batch as i32;
++            encoder.read_pos += batch as i32;
++            len -= batch;
++            available -= batch;
+         }
++        // The last 0–3 buffered bytes may become insertable on refill; their
++        // dictionary/cyclic positions have not advanced yet.
++        encoder.read_pos += len as i32;
++        encoder.pending_size += len as u32;
+     }
+ }

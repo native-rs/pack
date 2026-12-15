@@ -1,0 +1,120 @@
+name: Pack 7z HC4 upstream pilot
+
+on:
+  push:
+    branches: [bench/pack-7z-hc4-upstream]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pack-7z-hc4-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACK_REFERENCE: b448700dc366276c70436598a613c72d7d56208b
+  LZMA_CRATE_SHA256: 77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221
+  HC4_PATCH_SHA256: fb4426d393a05356371daf8f8b442e06e1adc4df0783fe89ffec29b266817ef7
+  SDK_7Z_SHA256: 1d9da340870b12712e9068be178a4436fbad785486b62aed6e2aa88ea1e3bb65
+
+jobs:
+  compare:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/bench/pack-7z-hc4-upstream'
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require only this Pack 0.3.1 pilot
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git merge-base --is-ancestor $env:PACK_REFERENCE HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $allowed = @('.github/workflows/hc4-upstream-pilot.yml','scripts/hc4-pilot-fixtures.py',
+                       'scripts/lzma-rust2-hc4-batch.patch','scripts/measure-hc4-upstream.ps1')
+          $diff = @(git diff --name-only $env:PACK_REFERENCE HEAD)
+          if ($LASTEXITCODE -or (Compare-Object @($allowed | Sort-Object) @($diff | Sort-Object))) {
+              throw "Unexpected source delta: $($diff -join ', ')"
+          }
+          $progressPreference = 'SilentlyContinue'
+          git worktree add --detach "$env:RUNNER_TEMP/pack-hc4-reference" $env:PACK_REFERENCE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git worktree add --detach "$env:RUNNER_TEMP/pack-hc4-candidate" $env:PACK_REFERENCE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify crate bundle and apply the exact prototype to the temporary crate
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $bundle = "$env:RUNNER_TEMP/lzma-rust2-0.26.1.crate"
+          $parent = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/pack-hc4-codec").FullName
+          Invoke-WebRequest 'https://static.crates.io/crates/lzma-rust2/lzma-rust2-0.26.1.crate' -OutFile $bundle -TimeoutSec 60
+          if ((Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash -ne $env:LZMA_CRATE_SHA256) { throw 'Crate digest mismatch.' }
+          # Normalize checkout CRLF; hash the exact reviewed LF patch applied below.
+          $trackedPatch = (Resolve-Path scripts/lzma-rust2-hc4-batch.patch).Path
+          $patch = "$env:RUNNER_TEMP/lzma-rust2-hc4-batch.patch"
+          $patchText = [IO.File]::ReadAllText($trackedPatch).Replace("`r`n", "`n")
+          [IO.File]::WriteAllText($patch, $patchText, [Text.UTF8Encoding]::new($false))
+          if ((Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash -ne $env:HC4_PATCH_SHA256) { throw 'Patch digest mismatch.' }
+          tar -xzf $bundle -C $parent
+          if ($LASTEXITCODE) { throw 'Could not extract the pinned crate.' }
+          $crate = Join-Path $parent 'lzma-rust2-0.26.1'
+          $before = (Get-FileHash -LiteralPath (Join-Path $crate 'src/lz/hc4.rs')).Hash
+          git -C $crate apply --check $patch
+          if ($LASTEXITCODE) { throw 'Patch does not apply to the pinned crate.' }
+          git -C $crate apply $patch
+          if ($LASTEXITCODE -or (Get-FileHash -LiteralPath (Join-Path $crate 'src/lz/hc4.rs')).Hash -eq $before) {
+              throw 'The benchmark would not use patched HC4 source.'
+          }
+          ("HC4_CRATE=" + $crate.Replace('\','/')) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build exact reference and candidate with distinct source, target directories and hashes
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $oldTarget = "$env:RUNNER_TEMP/pack-hc4-reference-target"
+          $newTarget = "$env:RUNNER_TEMP/pack-hc4-candidate-target"
+          Push-Location "$env:RUNNER_TEMP/pack-hc4-reference"
+          try {
+              cargo build --locked --release --target-dir $oldTarget -p native-pack --bin native-pack
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          Push-Location "$env:RUNNER_TEMP/pack-hc4-candidate"
+          try {
+              $lockLines = ([IO.File]::ReadAllText((Join-Path $PWD 'Cargo.lock'))).Replace("`r`n", "`n")
+              $oldEntry = @'
+          name = "lzma-rust2"
+          version = "0.26.1"
+          source = "registry+https://github.com/rust-lang/crates.io-index"
+          checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+          '@.Replace("`r`n", "`n")
+              if (!$lockLines.Contains($oldEntry)) { throw 'Unexpected locked LZMA package.' }
+              $newEntry = 'name = "lzma-rust2"' + "`n" + 'version = "0.26.1"'
+              $wantedLock = $lockLines.Replace($oldEntry, $newEntry)
+              [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.lock'), $wantedLock)
+              $cfg = "patch.crates-io.lzma-rust2.path='$env:HC4_CRATE'"
+              cargo --config $cfg build --locked --offline --release --target-dir $newTarget -p native-pack --bin native-pack
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              if ([IO.File]::ReadAllText((Join-Path $PWD 'Cargo.lock')) -cne $wantedLock) { throw 'Some other package changed.' }
+          } finally { Pop-Location }
+          Copy-Item -LiteralPath (Join-Path $oldTarget 'release/native-pack.exe') -Destination "$env:RUNNER_TEMP/pack-hc4-old.exe"
+          Copy-Item -LiteralPath (Join-Path $newTarget 'release/native-pack.exe') -Destination "$env:RUNNER_TEMP/pack-hc4-new.exe"
+          $oldHash = (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/pack-hc4-old.exe").Hash
+          $newHash = (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/pack-hc4-new.exe").Hash
+          if ($oldHash -eq $newHash) { throw 'Both Pack binaries resolved to the same executable.' }
+      - name: Compare exact output and resource use on Windows NTFS (pilot, no release)
+        run: |
+          ./scripts/measure-hc4-upstream.ps1 -Baseline "$env:RUNNER_TEMP/pack-hc4-old.exe" `
+            -Candidate "$env:RUNNER_TEMP/pack-hc4-new.exe" -RefSource "$env:RUNNER_TEMP/pack-hc4-reference" `
+            -Evidence "$env:RUNNER_TEMP/pack-hc4-upstream-evidence"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pack-hc4-windows-evidence
+          path: ${{ runner.temp }}/pack-hc4-upstream-evidence/results.json
+          if-no-files-found: warn
