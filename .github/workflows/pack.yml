@@ -2,7 +2,7 @@ name: Pack
 
 on:
   push:
-    branches: [main]
+    branches: [main, installer/v3-pilot]
   pull_request:
   workflow_dispatch:
 
@@ -11,7 +11,8 @@ permissions:
   contents: read
 
 env:
-  NATIVE_SETUP_REV: 2854a4a754d070db15866ab7317e60e39a7a9147
+  NATIVE_SETUP_REV: ${{ github.repository == 'native-rs/pack' && github.event_name == 'push' && github.ref == 'refs/heads/installer/v3-pilot' && '6ea46237316e0280f25d5ad70cd5cfb167760852' || '2854a4a754d070db15866ab7317e60e39a7a9147' }}
+  NATIVE_SETUP_PILOT: ${{ github.repository == 'native-rs/pack' && github.event_name == 'push' && github.ref == 'refs/heads/installer/v3-pilot' }}
 
 jobs:
   verify:
@@ -31,6 +32,21 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Version the disposable V3 pilot binary
+        if: env.NATIVE_SETUP_PILOT == 'true'
+        shell: pwsh
+        run: |
+          function Update-Version([string] $File, [string] $Regex, [int] $Count) {
+              $filePath = (Resolve-Path -LiteralPath $File).Path
+              $data = [IO.File]::ReadAllText($filePath)
+              $rx = [regex]::new($Regex)
+              if ($rx.Matches($data).Count -ne $Count) { throw "Unexpected source version in $File" }
+              [IO.File]::WriteAllText($filePath, $rx.Replace($data, '${1}0.3.2${2}'))
+          }
+          foreach ($manifest in @('Cargo.toml', 'desktop/Cargo.toml')) {
+              Update-Version $manifest '(?m)^(version = ")0\.3\.1(")(?=\r?$)' 1
+          }
+          Update-Version Cargo.lock '(?m)^(name = "(?:native-pack|pack-desktop)"\r?\nversion = ")0\.3\.1(")(?=\r?$)' 2
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo build --locked --release -p pack-desktop --bins --example bridge_client
       - uses: actions/upload-artifact@v5
@@ -83,6 +99,7 @@ jobs:
           native-setup pack --manifest $file --payload $stage --out $asset | Out-Host
           if ($LASTEXITCODE -or !(Get-Item $asset).Length) { throw 'Empty installer' }
       - name: Install, update and remove Pack Preview
+        if: env.NATIVE_SETUP_PILOT != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -102,7 +119,30 @@ jobs:
           if (!(Test-Path "$dir\Pack.exe")) { throw 'update failed' }
           Invoke-Wait "$dir\Uninstall.exe"
           if ((Test-Path "$dir\Pack.exe") -or (Test-Path $key) -or !(Test-Path "$dir\user.txt")) { throw 'uninstall failed' }
+      - name: Upgrade the official Pack Preview to V3 and verify installed functionality
+        if: env.NATIVE_SETUP_PILOT == 'true'
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          ./scripts/check-v3-preview.ps1 `
+            -Setup 'dist/packages/Pack-Preview-Setup-0.3.2-x64.exe' `
+            -Binary 'target/release/pack-desktop.exe' `
+            -Evidence "$env:RUNNER_TEMP/pack-v3-pilot"
       - uses: actions/upload-artifact@v5
+        if: always() && env.NATIVE_SETUP_PILOT == 'true'
+        with:
+          name: pack-v3-pilot-windows-evidence
+          path: ${{ runner.temp }}/pack-v3-pilot
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v5
+        if: env.NATIVE_SETUP_PILOT == 'true'
+        with:
+          name: pack-v3-pilot-DO-NOT-PUBLISH
+          path: dist/packages/Pack-Preview-Setup-*-x64.exe*
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v5
+        if: env.NATIVE_SETUP_PILOT != 'true'
         with:
           name: preview-setup
           path: dist/packages/Pack-Preview-Setup-*-x64.exe

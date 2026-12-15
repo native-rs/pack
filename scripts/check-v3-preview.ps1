@@ -1,0 +1,222 @@
+param([Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Binary,
+      [Parameter(Mandatory)][string]$Evidence)
+
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:GITHUB_REF -cne 'refs/heads/installer/v3-pilot' -or
+    $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REPOSITORY -cnotmatch '^native-rs/(pack|run)$') {
+    throw 'Only the disposable hosted Windows Preview pilot can use this script.'
+}
+$repo = ($env:GITHUB_REPOSITORY -split '/')[1]
+$fixtures = @{
+    pack = @{ Name = 'Pack'; Old = '0.3.1'; New = '0.3.2'; Bytes = 17869107
+              Hash = '02b8957660097fd72ac899449e30214612772496874e84cb2ff43652ffc79a81' }
+    run = @{ Name = 'Run'; Old = '0.2.1'; New = '0.2.2'; Bytes = 17113142
+             Hash = '5ec47343a6de262a6fa92d21bd74bac061063fe49ac1d8e8d981366d6eaded81' }
+}
+$f = $fixtures[$repo]
+$Setup = (Resolve-Path -LiteralPath $Setup).Path
+$Binary = (Resolve-Path -LiteralPath $Binary).Path
+$candidate = "$($f.Name)-Preview-Setup-$($f.New)-x64.exe"
+if ([IO.Path]::GetFileName($Setup) -cne $candidate) { throw 'Incorrect Preview asset name for Hub.' }
+
+$work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ("$repo-v3-" + [guid]::NewGuid()))
+$evidence = (New-Item -ItemType Directory -Force -Path $Evidence).FullName
+# These two apps read native Core preferences and register from LOCALAPPDATA.
+# Use a private catalog; Windows ARP/Start menu still use this disposable runner's real HKCU.
+$env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path $work.FullName 'Local')).FullName
+$dir = Join-Path $work.FullName "$($f.Name) Preview пользователь"
+$exe = Join-Path $dir "$($f.Name).exe"
+$remove = Join-Path $dir 'Uninstall.exe'
+$marker = Join-Path $env:LOCALAPPDATA "native\components\native.$repo.path"
+$profile = Join-Path $env:LOCALAPPDATA 'native\core\settings.v1.json'
+$userFile = Join-Path $dir 'мои данные.txt'
+$arpPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+$key = Join-Path $arpPath "native.$($f.Name).Preview_is1"
+$other = Join-Path $arpPath "native.$($f.Name)_is1"
+$link = Join-Path ([Environment]::GetFolderPath('Programs')) "native.\$($f.Name) Preview.lnk"
+$shell = New-Object -ComObject WScript.Shell
+if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $other) -or (Test-Path -LiteralPath $link)) {
+    throw 'Expected no Preview or Inno install; this pilot never converts or replaces the Inno profile.'
+}
+
+function Invoke-Setup([string]$File, [string[]]$Switches) {
+    $p = Start-Process -FilePath $File -ArgumentList $Switches -PassThru
+    try {
+        $null = $p.Handle
+        if (!$p.WaitForExit(150000)) { $p.Kill(); throw "Timeout: $File $Switches" }
+        if ($p.ExitCode) { throw "$File exited with $($p.ExitCode)" }
+    } finally { $p.Dispose() }
+}
+function Assert-Footer([string]$File) {
+    $s = [IO.File]::OpenRead($File)
+    try {
+        $bytes = [byte[]]::new(8)
+        $null = $s.Seek(-8, [IO.SeekOrigin]::End)
+        if ($s.Read($bytes, 0, 8) -ne 8 -or [Convert]::ToHexString($bytes) -cne '4E41544956450100') {
+            throw "$File does not preserve the native package footer recognised by Hub."
+        }
+    } finally { $s.Dispose() }
+}
+function Assert-Install([string]$Version, [string]$ExpectedBinary = '') {
+    $arp = Get-ItemProperty -LiteralPath $key
+    if ($arp.DisplayVersion -cne $Version -or $arp.DisplayName -cne "$($f.Name) Preview" -or
+        $arp.InstallLocation -ne $dir -or $arp.DisplayIcon -ne $exe -or
+        $arp.UninstallString -ne ('"' + $remove + '"') -or
+        $arp.QuietUninstallString -ne ('"' + $remove + '" /silent') -or (Test-Path -LiteralPath $other)) {
+        throw "$Version did not keep its existing Preview ARP identity and install path."
+    }
+    if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne $exe -or
+        !(Test-Path -LiteralPath $link -PathType Leaf) -or $shell.CreateShortcut($link).TargetPath -ne $exe) {
+        throw "$Version did not register the installed application and Start shortcut."
+    }
+    if ($ExpectedBinary -and (Get-FileHash -LiteralPath $exe).Hash -ne $ExpectedBinary) {
+        throw 'The installed EXE is not the one built in the same CI job.'
+    }
+    Assert-Footer $remove
+}
+function Remove-App([string]$Alias) {
+    Invoke-Setup $remove @($Alias)
+    for ($i = 0; $i -lt 100 -and (Test-Path -LiteralPath $remove); $i++) { Start-Sleep -Milliseconds 100 }
+    foreach ($item in $remove, $exe, $key, $link, $other) {
+        if (Test-Path -LiteralPath $item) { throw "Still installed after removal: $item" }
+    }
+    # The old installer can leave an inert catalog marker. It must not point at a
+    # surviving executable or silently switch to a different install.
+    if (Test-Path -LiteralPath $marker) {
+        $m = (Get-Content -LiteralPath $marker -Raw).Trim()
+        if ($m -ne $exe -or (Test-Path -LiteralPath $m)) { throw 'Unexpected live component after removal.' }
+    }
+}
+function Assert-Profile {
+    if ((Get-FileHash -LiteralPath $profile).Hash -ne $hashProfile -or
+        (Get-FileHash -LiteralPath $userFile).Hash -ne $hashUser) { throw 'Profile or local user data changed.' }
+}
+
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class V3Preview {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(
+        IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
+    public static IntPtr Message(IntPtr hwnd, int id, uint msg, IntPtr wp, IntPtr lp) {
+        IntPtr result, child = GetDlgItem(hwnd, id);
+        if (child == IntPtr.Zero || !IsWindowVisible(child) ||
+            SendMessageTimeout(child, msg, wp, lp, 2, 4000, out result) == IntPtr.Zero)
+            throw new InvalidOperationException("Missing, invisible or unresponsive native control " + id);
+        return result;
+    }
+    public static string Text(IntPtr hwnd, int id) {
+        var mem = Marshal.AllocHGlobal(4096);
+        try {
+            var len = Message(hwnd, id, 0x000D, (IntPtr)2048, mem).ToInt32();
+            return Marshal.PtrToStringUni(mem, len);
+        } finally { Marshal.FreeHGlobal(mem); }
+    }
+}
+'@
+[void][V3Preview]::SetProcessDPIAware()
+function Wait-Window($Process) {
+    for ($i = 0; $i -lt 250; $i++) {
+        $Process.Refresh()
+        if ($Process.HasExited) { throw "Window process exited $($Process.ExitCode)" }
+        if ($Process.MainWindowHandle -ne [IntPtr]::Zero -and $Process.Responding) { return $Process.MainWindowHandle }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'No responsive native window.'
+}
+function Capture([IntPtr]$Hwnd, [string]$Image) {
+    [void][V3Preview]::SetForegroundWindow($Hwnd)
+    Start-Sleep -Milliseconds 250
+    $rect = [V3Preview+Rect]::new()
+    if (![V3Preview]::GetWindowRect($Hwnd, [ref]$rect)) { throw 'No visible window bounds.' }
+    $bitmap = [Drawing.Bitmap]::new(($rect.Right - $rect.Left), ($rect.Bottom - $rect.Top))
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+        $bitmap.Save((Join-Path $evidence "$Image.png"), [Drawing.Imaging.ImageFormat]::Png)
+    } finally { $graphics.Dispose(); $bitmap.Dispose() }
+}
+
+# Check the actual V3 upgrade wizard from the same package Hub would use, then
+# cancel and prove the currently installed package was untouched.
+function Test-Wizard {
+    $p = Start-Process -FilePath $Setup -PassThru
+    try {
+        $null = $p.Handle
+        $hwnd = Wait-Window $p
+        Capture $hwnd '01-preview-upgrade'
+        if ([V3Preview]::Text($hwnd, 111) -cne "Обновить $($f.Name)?" -or
+            [V3Preview]::Text($hwnd, 121) -cne "$($f.Old) → $($f.New)" -or
+            [V3Preview]::Text($hwnd, 1) -cne 'Обновить' -or
+            [V3Preview]::Message($hwnd, 101, 0x00F0, 0, 0).ToInt32() -ne 0) {
+            throw 'Unexpected upgrade state, version or startup consent.'
+        }
+        $null = [V3Preview]::Message($hwnd, 2, 0x00F5, 0, 0)
+        if (!$p.WaitForExit(10000) -or $p.ExitCode) { throw 'Cancel failed.' }
+    } finally {
+        if (!$p.HasExited) { $p.Kill() }
+        $p.Dispose()
+    }
+}
+
+$previousName = "$($f.Name)-Preview-Setup-$($f.Old)-x64.exe"
+$previous = Join-Path $work.FullName $previousName
+Invoke-WebRequest -Uri "https://github.com/native-rs/$repo/releases/download/v$($f.Old)/$previousName" -OutFile $previous
+if ((Get-Item -LiteralPath $previous).Length -ne $f.Bytes -or
+    (Get-FileHash -LiteralPath $previous).Hash -ne $f.Hash) { throw 'Previous published Preview asset differs.' }
+Assert-Footer $previous
+Assert-Footer $Setup
+$digest = (Get-FileHash -LiteralPath $Setup).Hash.ToLowerInvariant()
+Set-Content -LiteralPath "$Setup.sha256" -Value "$digest  $candidate" -Encoding ascii
+$expected = (Get-FileHash -LiteralPath $Binary).Hash
+
+Invoke-Setup $previous @('/silent', ('"/DIR=' + $dir + '"'))
+Assert-Install $f.Old
+$oldHash = (Get-FileHash -LiteralPath $exe).Hash
+New-Item -ItemType Directory -Force -Path (Split-Path $profile) | Out-Null
+Set-Content -LiteralPath $profile -Encoding utf8 -Value "{`"schema`":1,`"shared`":{`"theme`":`"dark`",`"notifications`":false},`"shortcuts`":{`"native.$repo`":`"F`"}}"
+Set-Content -LiteralPath $userFile -Encoding utf8 -Value 'Сохрани этот файл.'
+$hashProfile = (Get-FileHash -LiteralPath $profile).Hash
+$hashUser = (Get-FileHash -LiteralPath $userFile).Hash
+
+Test-Wizard
+Assert-Install $f.Old $oldHash
+Assert-Profile
+# Exact Hub quiet switches, no /DIR: keep the previously registered custom location.
+Invoke-Setup $Setup @('/silent','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',
+                     '/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS','/S')
+Assert-Install $f.New $expected
+Assert-Profile
+if ($repo -ceq 'pack') {
+    # The existing standalone smoke opens and extracts an actual ZIP from the installed binary,
+    # verifying file hashes; no Path, Hub or Bridge is required.
+    powershell.exe -NoProfile -File "$PSScriptRoot/preview-window.ps1" -Executable $exe -Output (Join-Path $evidence 'installed')
+    if ($LASTEXITCODE) { throw 'Installed Pack ZIP extraction failed.' }
+} else {
+    $p = Start-Process -FilePath $exe -PassThru
+    try {
+        $null = $p.Handle
+        $hwnd = Wait-Window $p
+        if ($p.MainWindowTitle -cne 'native. / Run') { throw 'Installed Run did not open its standalone window.' }
+        Capture $hwnd '02-installed-run'
+    } finally {
+        if (!$p.HasExited -and !($p.CloseMainWindow() -and $p.WaitForExit(6000))) { $p.Kill() }
+        $p.Dispose()
+    }
+}
+Remove-App '/silent'
+Assert-Profile
+# Fresh Preview uses the same identities/aliases and must not reset retained data.
+Invoke-Setup $Setup @('/VERYSILENT', ('"/DIR=' + $dir + '"'))
+Assert-Install $f.New $expected
+Remove-App '/S'
+Assert-Profile
+Write-Host "$($f.Name) $($f.Old) -> $($f.New) Preview: preserved appearance choice, profile, data, ARP, shortcut and custom location. Installed operation and removal passed."
