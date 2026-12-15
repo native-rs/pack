@@ -1,0 +1,92 @@
+name: Pack 7z block-policy research (no release)
+
+on:
+  push:
+    branches: [bench/pack-7z-block-policy]
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    if: github.repository == 'native-rs/pack' && github.event_name == 'push' && github.ref == 'refs/heads/bench/pack-7z-block-policy' && !github.event.deleted
+    runs-on: windows-2025
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PACK_BASE: 8c0bfa152080b281551ffb369e539078bc5d42b2
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 8c0bfa152080b281551ffb369e539078bc5d42b2
+          path: reference
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Confirm immutable baseline and QA-only file changes
+        run: |
+          $parents = (git show -s --format=%P HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $parents -cne $env:PACK_BASE) { throw 'Expected one QA commit on exact Windows-tested Pack 0.3.2.' }
+          $ref = (git -C reference rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $ref -cne $env:PACK_BASE) { throw 'Wrong released reference' }
+          $changes = @(git diff --name-only --no-renames $env:PACK_BASE HEAD)
+          $allowed = @('.github/workflows/qa-7z-block-policy.yml','docs/qa/pack-7z-block-policy.md',
+                       'examples/pack_7z_block_profile.rs','scripts/qa/measure_7z_block_policy.py')
+          if ($LASTEXITCODE -or $null -ne (Compare-Object $allowed $changes -CaseSensitive)) { throw 'Unexpected production delta' }
+          $volume = Get-Volume -DriveLetter (([IO.Path]::GetPathRoot($env:RUNNER_TEMP))[0])
+          if ($volume.FileSystem -ne 'NTFS' -or $volume.DriveType -ne 'Fixed') { throw 'Warm fixed local NTFS required' }
+          if ([Environment]::ProcessorCount -lt 4) { throw 'This matrix requires at least four logical CPUs' }
+      - name: Verify the official portable Windows x64 7-Zip and existing Job counter helper
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pack-7z-block-policy'
+          $null = New-Item -ItemType Directory -Force -Path $root,(Join-Path $root 'evidence')
+          $asset = Join-Path $root '7z2606-extra.7z'
+          Invoke-WebRequest 'https://github.com/ip7z/7zip/releases/download/26.06/7z2606-extra.7z' -OutFile $asset -MaximumRetryCount 3
+          if ((Get-FileHash $asset).Hash -ine '396c180f12d2247c24b0b1fcd482c6fc2a2700f61211ffede1061dd971f5e104') { throw 'Wrong pinned official Extra package' }
+          $bootstrap = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          if (!(Test-Path -LiteralPath $bootstrap)) { $bootstrap = (Get-Command 7z.exe -ErrorAction Stop).Source }
+          & $bootstrap x -y "-o$root" $asset 'x64/7za.exe'
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash (Join-Path $root 'x64/7za.exe')).Hash -ine 'dd3757f31c97e33776f2590317d4fb12f2da075db3dbb1e3f94d0f2a01d84ffa') { throw 'Wrong portable 7za x64 26.06' }
+          $helper = Join-Path $root 'measure_windows.py'
+          Copy-Item -LiteralPath reference/scripts/benchmark/measure_windows.py -Destination $helper
+          if ((Get-FileHash $helper).Hash -ine 'e24fe593c350693f6054f915d4cd05170e7a5a5049f5091ce295e2cda6bb5562') { throw 'Unexpected Windows timing helper' }
+          $os = Get-CimInstance Win32_OperatingSystem
+          [ordered]@{ workflow=$env:GITHUB_WORKFLOW; head=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; runner=$env:RUNNER_ENVIRONMENT;
+            os=$os.Caption; build=$os.BuildNumber; product_type=$os.ProductType; filesystem='NTFS';
+            cpu=@(Get-CimInstance Win32_Processor | ForEach-Object Name); logical_cpus=[Environment]::ProcessorCount;
+            memory_bytes=(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory } | ConvertTo-Json |
+            Set-Content -LiteralPath (Join-Path $root 'evidence/runner.json') -Encoding utf8
+      - name: Build unchanged CLI and diagnostic example in distinct Rust target directories
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'pack-7z-policy-reference-target'
+          cargo +1.100.1 build --release --locked --manifest-path reference/Cargo.toml -p native-pack --bin native-pack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'pack-7z-policy-probe-target'
+          cargo +1.100.1 build --release --locked -p native-pack --example pack_7z_block_profile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Measure warm NTFS, verify every decoded SHA and record phase controls separately
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pack-7z-block-policy'
+          $cli = Join-Path $env:RUNNER_TEMP 'pack-7z-policy-reference-target/release/native-pack.exe'
+          $probe = Join-Path $env:RUNNER_TEMP 'pack-7z-policy-probe-target/release/examples/pack_7z_block_profile.exe'
+          $env:TEMP = $env:RUNNER_TEMP; $env:TMP = $env:RUNNER_TEMP
+          python scripts/qa/measure_7z_block_policy.py --source reference --pack $cli --probe $probe `
+            --seven "$root/x64/7za.exe" --windows-job "$root/measure_windows.py" --output "$root/evidence/results.json" --pairs 3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: pack-7z-block-policy-evidence
+          path: ${{ runner.temp }}/pack-7z-block-policy/evidence/*.json
+          retention-days: 7
+          if-no-files-found: warn
