@@ -48,7 +48,8 @@ function Measure-Create([string]$Variant, [int]$Pair, [string]$Archive, [string]
             } catch [InvalidOperationException] { if (!$proc.HasExited) { throw } }
         }
         $clock.Stop()
-        $copy.GetAwaiter().GetResult()
+        # Task's completion value is an implementation detail, not a sample row.
+        $null = $copy.GetAwaiter().GetResult()
         if ($proc.ExitCode -ne 0) { throw "$Variant exit $($proc.ExitCode)" }
         $cpu = $proc.TotalProcessorTime.TotalMilliseconds
         if (!$samples -or $working -le 0 -or $cpu -le 0) { throw "$Variant has incomplete resource observations" }
@@ -58,6 +59,26 @@ function Measure-Create([string]$Variant, [int]$Pair, [string]$Archive, [string]
             max_private_sampled_bytes=$private; memory_samples=$samples
         }
     } finally { if (!$proc.HasExited) { $proc.Kill() }; $proc.Dispose() }
+}
+function Assert-Measurement([object[]]$Rows,[string]$Variant,[int]$Pair) {
+    if ($Rows.Count -ne 1 -or $Rows[0] -isnot [pscustomobject]) {
+        throw "$Variant pair $Pair must emit one measurement object, not $($Rows.Count) outputs"
+    }
+    $row = $Rows[0]
+    $required = @('variant','pair','duration_ms','cpu_ms','peak_ws_sampled_bytes','max_private_sampled_bytes','memory_samples')
+    if (Compare-Object @($required | Sort-Object) @($row.PSObject.Properties.Name | Sort-Object)) {
+        throw "$Variant pair $Pair measurement schema differs"
+    }
+    if ($row.variant -isnot [string] -or $row.variant -cne $Variant -or
+        $row.pair -isnot [int] -or $row.pair -ne $Pair -or
+        $row.duration_ms -isnot [double] -or ![double]::IsFinite($row.duration_ms) -or $row.duration_ms -le 0 -or
+        $row.cpu_ms -isnot [double] -or ![double]::IsFinite($row.cpu_ms) -or $row.cpu_ms -le 0 -or
+        $row.peak_ws_sampled_bytes -isnot [long] -or $row.peak_ws_sampled_bytes -le 0 -or
+        $row.max_private_sampled_bytes -isnot [long] -or $row.max_private_sampled_bytes -le 0 -or
+        $row.memory_samples -isnot [int] -or $row.memory_samples -le 0) {
+        throw "$Variant pair $Pair has invalid measurement types or values"
+    }
+    return $row
 }
 function Median($Values) {
     $v = @($Values | Sort-Object)
@@ -89,7 +110,7 @@ try {
             $order = if ($i % 2) { 'baseline','candidate' } else { 'candidate','baseline' }
             foreach ($variant in $order) {
                 $zip = Join-Path $scenario "$variant-$i.zip"
-                $sample = Measure-Create $variant $i $zip $source
+                $sample = Assert-Measurement @(Measure-Create $variant $i $zip $source) $variant $i
                 $hash = Sha $zip
                 if (!$knownHash) { $knownHash = $hash }
                 if ($hash -cne $knownHash) { throw "$mode archive bytes changed in pair ${i}: $variant" }
@@ -109,13 +130,16 @@ try {
         $record.sha256 = $knownHash
         $record.medians = @{}
         $record.paired_candidate_minus_baseline = @{}
-        $refs = @($samples | Where-Object variant -ceq 'baseline')
-        $cands = @($samples | Where-Object variant -ceq 'candidate')
+        $refs = @($samples | Where-Object { $_.variant -ceq 'baseline' })
+        $cands = @($samples | Where-Object { $_.variant -ceq 'candidate' })
+        if ($samples.Count -ne (2 * $numPairs) -or $refs.Count -ne $numPairs -or $cands.Count -ne $numPairs) {
+            throw "Expected $numPairs measured pairs, found $($refs.Count) baseline and $($cands.Count) candidate rows"
+        }
         foreach ($metric in 'duration_ms','cpu_ms','peak_ws_sampled_bytes','max_private_sampled_bytes') {
             $record.medians[$metric] = @{ baseline=(Median @($refs.$metric)); candidate=(Median @($cands.$metric)) }
             $record.paired_candidate_minus_baseline[$metric] = Median @(
                 for ($i=0; $i -lt $numPairs; $i++) {
-                    if ($cands[$i].pair -ne $refs[$i].pair) { throw 'Different trial pairs' }
+                    if ($cands[$i].pair -ne ($i + 1) -or $refs[$i].pair -ne ($i + 1)) { throw 'Unexpected trial pair ordering' }
                     $cands[$i].$metric - $refs[$i].$metric
                 }
             )
