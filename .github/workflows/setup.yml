@@ -7,12 +7,6 @@ on:
         description: Successful Pack build run on main
         required: true
         type: string
-      publish_preview:
-        description: Publish a prerelease with the verified installer
-        required: true
-        type: boolean
-        default: false
-
 permissions:
   actions: read
   contents: read
@@ -22,35 +16,3 @@ jobs:
     uses: ./.github/workflows/verify-setup.yml
     with:
       build_run: ${{ inputs.build_run }}
-
-  publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_preview
-    needs: setup
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: pack-setup-windows-x64
-          path: dist
-      - name: Publish the preview
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          setup=(dist/Pack-Setup-*-x64.exe)
-          test "${#setup[@]}" = 1
-          name="${setup[0]##*/}"
-          version="${name#Pack-Setup-}"
-          version="${version%-x64.exe}"
-          tag="v$version-preview"
-          cat > notes.md <<'NOTES'
-          Pack для Windows 11 x64. Открывает ZIP, показывает список файлов, собирает выбранные файлы в архив и распаковывает его рядом.
-
-          Скачай Setup и запусти его. Pack появится в меню «Пуск». Интеграции с Path и Flow запланированы.
-          NOTES
-          gh release create "$tag" "${setup[0]}" "${setup[0]}.sha256" \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "Pack $version Preview" --notes-file notes.md

@@ -1,9 +1,13 @@
 [package]
 name = "native-pack"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+
+# Internal benchmark only; not enabled for Pack installers.
+[features]
+experimental-7z-parallel = []
 
 [workspace]
 members = ["desktop"]

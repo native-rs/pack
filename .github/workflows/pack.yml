@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      benchmark_experimental:
+        description: Measure the internal 7z experiment instead of default Pack
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -24,15 +29,24 @@ jobs:
       - uses: actions/checkout@v6
       - run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
       - run: cargo test --workspace --locked
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked -p native-pack --features experimental-7z-parallel
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo fmt --all -- --check
 
   desktop:
     runs-on: windows-latest
+    outputs:
+      preview_id: ${{ steps.preview-artifact.outputs.artifact-id }}
+      preview_digest: ${{ steps.preview-artifact.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo build --locked --release -p pack-desktop --bins --example bridge_client
+      - name: Verify the redesigned Pack window and keep screenshots
+        shell: powershell
+        timeout-minutes: 3
+        run: ./scripts/verify-redesign.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews/redesign"
       - uses: actions/upload-artifact@v5
         if: always()
         with:
@@ -74,6 +88,7 @@ jobs:
           $stage = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/preview-files"
           Copy-Item target/release/pack-desktop.exe "$stage/Pack.exe"
           Copy-Item installer/gpui-apache.txt "$stage/gpui-apache.txt"
+          Copy-Item media/FLUENT-LICENSE.txt "$stage/FLUENT-LICENSE.txt"
           $manifest = Get-Content setup.json -Raw | ConvertFrom-Json
           $manifest.version = $version
           $file = "$env:RUNNER_TEMP/setup.json"
@@ -103,56 +118,65 @@ jobs:
           Invoke-Wait "$dir\Uninstall.exe"
           if ((Test-Path "$dir\Pack.exe") -or (Test-Path $key) -or !(Test-Path "$dir\user.txt")) { throw 'uninstall failed' }
       - uses: actions/upload-artifact@v5
+        id: preview-artifact
         with:
           name: preview-setup
           path: dist/packages/Pack-Preview-Setup-*-x64.exe
           if-no-files-found: error
 
+  performance:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Compare locked Pack builds and pinned 7-Zip
+        shell: pwsh
+        env:
+          PACK_EXPERIMENTAL: ${{ inputs.benchmark_experimental }}
+        run: |
+          $params = @{ Repository = $pwd; Result = "$pwd/pack-seven-windows.json"; Runs = 3 }
+          if ($env:PACK_EXPERIMENTAL -eq 'true') { $params.Experimental = $true }
+          ./scripts/benchmark/run-pack-seven-windows.ps1 @params
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pack-performance-windows
+          path: pack-seven-windows.json
+          if-no-files-found: warn
+
   installer:
     needs: [verify, desktop]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/verify-setup.yml
 
-  preview:
-    needs: installer
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+  publish:
+    # Disabled until the owner explicitly approves a functionality-only release
+    # or the comparative Windows resource/speed targets are met and reviewed.
+    if: ${{ false }}
+    needs: [desktop, installer, performance]
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     concurrency:
-      group: preview-publish
+      group: pack-regular-publish
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v6
-        with:
-          name: preview-setup
-          path: publish
-      - name: Publish verified Windows Preview
+      - name: Publish the verified Pack release
         env:
           GH_TOKEN: ${{ github.token }}
+          STABLE_ARTIFACT_ID: ${{ needs.installer.outputs.stable_id }}
+          STABLE_ARTIFACT_DIGEST: ${{ needs.installer.outputs.stable_digest }}
+          PREVIEW_ARTIFACT_ID: ${{ needs.desktop.outputs.preview_id }}
+          PREVIEW_ARTIFACT_DIGEST: ${{ needs.desktop.outputs.preview_digest }}
         shell: bash
-        run: |
-          set -euo pipefail
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          tag="v$version"
-          cd publish
-          asset="Pack-Preview-Setup-${version}-x64.exe"
-          test -s "$asset"
-          sha256sum "$asset" > "$asset.sha256"
-          sha256sum -c "$asset.sha256"
-          if gh release view "$tag" --json isDraft,isPrerelease,assets > "$RUNNER_TEMP/existing.json"; then
-            jq -e --arg file "$asset" '.isPrerelease and (.isDraft | not) and (.assets | map(.name) | index($file) != null and index($file + ".sha256") != null)' "$RUNNER_TEMP/existing.json"
-            echo "Version already published. Existing assets kept."
-            exit 0
-          fi
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
-            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
-          fi
-          gh release create "$tag" "$asset" "$asset.sha256" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "Pack $version Preview" --notes "Windows 11 x64. Установщик $asset и контрольная сумма SHA-256."
-          gh release view "$tag" --json url,assets,isPrerelease
+        run: bash scripts/publish-release.sh

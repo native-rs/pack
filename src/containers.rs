@@ -8,7 +8,13 @@ const MEMORY: u64 = 256 * 1024 * 1024;
 fn seven(file: &mut File) -> io::Result<ArchiveReader<&mut File>> {
     let mut reader =
         ArchiveReader::new_with_memory_limit(file, Password::empty(), (MEMORY / 1024) as usize)
-            .map_err(io::Error::other)?;
+            .map_err(|error| {
+                if matches!(&error, sevenz_rust2::Error::UnsupportedCompressionMethod(method) if method == "AES256_SHA256") {
+                    io::Error::new(ErrorKind::Unsupported, "Архив 7z защищён паролем. Pack пока не поддерживает такие архивы.")
+                } else {
+                    io::Error::other(error)
+                }
+            })?;
     reader.set_thread_count(1);
     Ok(reader)
 }

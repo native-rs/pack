@@ -140,11 +140,11 @@ try {
             $before = (Get-FileHash -LiteralPath $existing).Hash
             $destination = Join-Path $work 'Проект (2)'
         }
-        # The first command is focused on startup. Move through Files and Folders to Extract.
-        Send-PackKey 9
-        Send-PackKey 9
-        Send-PackKey 9
-        Send-PackKey 13
+        # Pack retains a keyboard action for the main extraction command.
+        [NativePreview]::keybd_event(17, 0, 0, [UIntPtr]::Zero)
+        try { Send-PackKey 69 } finally {
+            [NativePreview]::keybd_event(17, 0, 2, [UIntPtr]::Zero)
+        }
         $files = @(Get-ChildItem -LiteralPath $source -File)
         for ($i = 0; $i -lt 100; $i++) {
             if (@(Get-ChildItem $destination -File -ErrorAction SilentlyContinue).Count -eq $files.Count) { break }

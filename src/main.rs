@@ -1,6 +1,6 @@
 use std::{env, io, path::PathBuf, process::ExitCode};
 
-use native_pack::{create, extract, list};
+use native_pack::{Format, create, extract, list};
 
 fn main() -> ExitCode {
     match run() {
@@ -33,6 +33,15 @@ fn run() -> io::Result<()> {
             println!("Извлечено файлов: {}", result.files);
         }
         (Some("create"), [destination, sources @ ..]) if !sources.is_empty() => {
+            if !matches!(
+                Format::from_path(destination),
+                Some(Format::Zip | Format::Seven | Format::Tar | Format::TarGz)
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Для нового архива укажите расширение .zip, .7z, .tar, .tar.gz или .tgz.",
+                ));
+            }
             let result = create(sources, destination, || false, |_| {})?;
             println!("Добавлено файлов: {}", result.files);
         }

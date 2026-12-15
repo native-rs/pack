@@ -5,6 +5,11 @@ on:
       build_run:
         type: string
         default: ''
+    outputs:
+      stable_id:
+        value: ${{ jobs.setup.outputs.stable_id }}
+      stable_digest:
+        value: ${{ jobs.setup.outputs.stable_digest }}
 permissions:
   actions: read
   contents: read
@@ -12,6 +17,9 @@ permissions:
 jobs:
   setup:
     runs-on: windows-latest
+    outputs:
+      stable_id: ${{ steps.stable-artifact.outputs.artifact-id }}
+      stable_digest: ${{ steps.stable-artifact.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v4
       - name: Verify the source build
@@ -71,6 +79,7 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $setup.FullName).Hash.ToLowerInvariant()
           "$hash  $($setup.Name)" | Set-Content -LiteralPath "$($setup.FullName).sha256" -Encoding ASCII
       - uses: actions/upload-artifact@v4
+        id: stable-artifact
         with:
           name: pack-setup-windows-x64
           path: dist/Pack-Setup-*
