@@ -56,10 +56,12 @@ def timed(cmd, cwd):
     if os.name == "nt":
         from measure_windows import measure
         elapsed, rss, cpu, processes = measure(list(map(str, cmd)), cwd)
-        assert processes == 1
-        return [elapsed, cpu, rss]
+        # A Windows CLI may also own a console host. Retain the whole Job's
+        # user+kernel CPU and peak sampled working set; report process counts.
+        assert 1 <= processes <= 256 and rss > 0 and elapsed > 0
+        return [elapsed, cpu, rss, processes]
     # Local validation uses a wait4 wrapper reporting wall ms, CPU ms, RSS KiB.
-    return list(map(float, run([str(Path(sys.argv[5]).resolve()), *cmd], cwd).split()))
+    return list(map(float, run([str(Path(sys.argv[5]).resolve()), *cmd], cwd).split())) + [1]
 
 
 def generate(name, root):
@@ -109,6 +111,8 @@ def benchmark(name, work, tools):
             arc = work / "out.7z"
             args = (["a", "-mx=1", "-m0=lzma2:d=1m:mf=hc4", "-mmt=2", "-t7z", "-bso0", "-bsp0"]
                     if label == "7zip" else ["create"])
+            if trial == 0:
+                print(name, label, 'checking archive', flush=True)
             values = timed([tools[label], *args, arc, "data"], src)
             rows.append([label, trial, values + [arc.stat().st_size]])
             digest = sha(arc)
@@ -122,7 +126,7 @@ def benchmark(name, work, tools):
     medians = {tool: [round(statistics.median(col), 3) for col in
                       zip(*(v for label, _, v in rows if label == tool))] for tool in tools}
     print(name, "PASS", json.dumps(medians), flush=True)
-    assert medians["candidate"][3] <= medians["base"][3], "larger archive"
+    assert medians["candidate"][4] <= medians["base"][4], "larger archive"
     return dict(manifest_sha=hashlib.sha256(json.dumps(expected).encode()).hexdigest(),
                 hashes=hashes, medians=medians, rows=rows)
 
@@ -133,7 +137,7 @@ if __name__ == "__main__":
     tools = dict(zip(("base", "candidate", "7zip"), map(lambda p: Path(p).resolve(), sys.argv[1:4])))
     output = Path(sys.argv[4]).resolve()
     report = dict(cpus=pin_two_cpus(), host=platform.platform(), records={},
-                  fields=["wall_ms", "cpu_ms", "peak_working_set_KiB", "bytes"],
+                  fields=["wall_ms", "cpu_ms", "peak_tree_working_set_KiB", "job_processes", "bytes"],
                   binaries={k: sha(v) for k, v in tools.items()})
     assert report["binaries"]["base"] != report["binaries"]["candidate"]
     if os.name == "nt":
