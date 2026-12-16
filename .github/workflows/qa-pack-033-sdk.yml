@@ -1,0 +1,150 @@
+name: Pack 0.3.3 QA - Windows SDK setup and upgrade from 0.3.2
+
+on:
+  push:
+    branches: [qa/pack-033-sdk-upgrade]
+
+permissions:
+  contents: read
+
+env:
+  REVIEWED_MAIN: 037454407110ba67fb784d1d1d0adb3ffedd2aaa
+  PRODUCTION_SOURCE: 6179bb71b5170f73eb0946a7f89e9f73a1aaad63
+  PRODUCTION_TREE: d7308db187f2e28645c5ec4c3d580690152f1cf2
+  APPROVED_SETUP_RECIPE: f2f051c9120cf033ed20ac052bf596ae956351e9
+  NATIVE_SETUP_REV: 464e45acd02f2d439414db23b2709c9f49af5260
+  CARGO_TERM_COLOR: never
+
+jobs:
+  verify:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/qa/pack-033-sdk-upgrade'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify the exact clean RC and restrict this checkout to disposable tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or !$env:RUNNER_TEMP -or $PSVersionTable.PSVersion -lt [version]'7.4' -or
+              $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows with PowerShell 7.4+ only.' }
+          $tree = (& git rev-parse "$($env:PRODUCTION_SOURCE)^{tree}").Trim()
+          if ($LASTEXITCODE -or $tree -cne $env:PRODUCTION_TREE) { throw 'Wrong candidate tree.' }
+          git merge-base --is-ancestor $env:REVIEWED_MAIN $env:PRODUCTION_SOURCE
+          if ($LASTEXITCODE) { throw 'Wrong stable baseline.' }
+          git merge-base --is-ancestor $env:PRODUCTION_SOURCE HEAD
+          if ($LASTEXITCODE) { throw 'Wrong RC parent.' }
+          $actual = @(git diff --name-only $env:PRODUCTION_SOURCE HEAD)
+          $expected = @('.github/workflows/qa-pack-033-sdk.yml','scripts/qa-pack-033-upgrade.ps1','scripts/verify-pack-v033-package.py')
+          if ($LASTEXITCODE -or (Compare-Object -CaseSensitive $expected $actual)) { throw "Non-test changes: $actual" }
+          $recipe = (& git rev-parse "$($env:PRODUCTION_SOURCE):setup.json").Trim()
+          if ($LASTEXITCODE -or $recipe -cne $env:APPROVED_SETUP_RECIPE) { throw 'Installation recipe changed.' }
+          $work = Join-Path $env:RUNNER_TEMP "pack-v033-production-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $prod = Join-Path $work 'production'
+          git worktree add --detach $prod $env:PRODUCTION_SOURCE
+          if ($LASTEXITCODE) { throw 'Failed to check out RC.' }
+          $head = (& git -C $prod rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -or $head -cne $env:PRODUCTION_SOURCE) { throw 'Wrong checkout.' }
+          Write-Host "QA-only RC commit $head, tree $tree, recipe $recipe"
+      - name: Format, lint Windows workspace and require 35 passing archive tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v033-production-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $prod = Join-Path $work 'production'
+          $evidence = (New-Item -ItemType Directory -Path 'release-evidence').FullName
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          if ($LASTEXITCODE) { throw 'Could not install pinned Rust toolchain.' }
+          cargo +1.100.1 fmt --all --manifest-path "$prod/Cargo.toml" -- --check
+          if ($LASTEXITCODE) { throw 'Cargo formatting failed.' }
+          $target = Join-Path $work 'target-candidate'
+          cargo +1.100.1 clippy --manifest-path "$prod/Cargo.toml" --workspace --all-targets --locked --target-dir $target -- -D warnings
+          if ($LASTEXITCODE) { throw 'Strict Windows workspace lint failed.' }
+          $rustLog = Join-Path $evidence 'archive-tests.txt'
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($suite in @(
+              @{Options=@('--lib'); Name='library'; Count=9},
+              @{Options=@('--bin','native-pack'); Name='cli'; Count=3},
+              @{Options=@('--test','archives'); Name='archives'; Count=10},
+              @{Options=@('--test','desktop_semantics'); Name='desktop_semantics'; Count=2},
+              @{Options=@('--test','formats'); Name='formats'; Count=10},
+              @{Options=@('--test','seven_performance_paths'); Name='seven_performance_paths'; Count=1}
+          )) {
+              "=== $($suite.Name) ($($suite.Count) expected) ===" | Tee-Object -FilePath $rustLog -Append
+              $options = $suite.Options
+              $lines = @(& cargo +1.100.1 test --manifest-path "$prod/Cargo.toml" --color never --locked --release --target-dir $target -p native-pack @options -- --color never 2>&1)
+              $code = $LASTEXITCODE
+              $lines | ForEach-Object { "$_" } | Tee-Object -FilePath $rustLog -Append
+              $result = @($lines | Where-Object { "$_" -match '^test result:' })
+              $expected = "^test result: ok\. $($suite.Count) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+              if ($code -ne 0 -or $result.Count -ne 1 -or "$($result[0])" -notmatch $expected) {
+                  throw "$($suite.Name) did not pass in full (exit: $code, summary: $($result -join ' | '))."
+              }
+          }
+      - name: Build and verify the actual standalone Rust desktop redesign
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v033-production-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $target = Join-Path $work 'target-candidate'
+          $prod = Join-Path $work 'production'
+          cargo +1.100.1 build --manifest-path "$prod/Cargo.toml" --locked --release --target-dir $target -p pack-desktop --bins --example bridge_client
+          if ($LASTEXITCODE) { throw 'Rust desktop build failed.' }
+          $exe = Join-Path $target 'release/pack-desktop.exe'
+          powershell.exe -NoProfile -File "$prod/scripts/verify-redesign.ps1" -Executable $exe -Output "$pwd/release-evidence/redesign"
+          if ($LASTEXITCODE) { throw 'Windows desktop redesign checks failed.' }
+          powershell.exe -NoProfile -File "$prod/scripts/preview-window.ps1" -Executable $exe -Output "$pwd/release-evidence/request" -BridgeClient "$target/release/examples/bridge_client.exe"
+          if ($LASTEXITCODE) { throw 'Typed integration failed.' }
+      - name: Build a fresh standalone V3 setup from this run only
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v033-production-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $tools = Join-Path $work 'sdk'
+          cargo +1.100.1 install --git https://github.com/native-rs/sdk --rev $env:NATIVE_SETUP_REV native-setup --locked --root $tools
+          if ($LASTEXITCODE) { throw 'Could not build the pinned shared native-setup.' }
+          $stage = (New-Item -ItemType Directory -Path (Join-Path $work 'payload')).FullName
+          Copy-Item -LiteralPath (Join-Path $work 'target-candidate/release/pack-desktop.exe') -Destination (Join-Path $stage 'Pack.exe')
+          $prod = Join-Path $work 'production'
+          Copy-Item -LiteralPath "$prod/installer/gpui-apache.txt","$prod/media/FLUENT-LICENSE.txt" -Destination $stage
+          $manifest = Get-Content -LiteralPath "$prod/setup.json" -Raw | ConvertFrom-Json
+          $manifest.version = '0.3.3'
+          $manifestFile = Join-Path $work 'setup.json'
+          $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifestFile -Encoding utf8NoBOM
+          $out = (New-Item -ItemType Directory -Path 'release-build').FullName
+          $asset = Join-Path $out 'Pack-Preview-Setup-0.3.3-x64.exe'
+          $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $tools 'bin/native-setup.exe'))
+          $start.UseShellExecute = $false
+          foreach ($part in @('pack','--manifest',$manifestFile,'--payload',$stage,'--out',$asset)) {
+              $start.ArgumentList.Add($part)
+          }
+          $packer = [Diagnostics.Process]::Start($start)
+          try {
+              if (!$packer.WaitForExit(120000)) { $packer.Kill(); throw 'V3 package tool timed out.' }
+              if ($packer.ExitCode) { throw "V3 package tool failed: $($packer.ExitCode)" }
+          } finally { $packer.Dispose() }
+          $digest = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          $identity = @(python scripts/verify-pack-v033-package.py $asset --sha256 $digest)
+          if ($LASTEXITCODE -or $identity.Count -ne 1) { throw 'Wrong or invalid SDK asset identity.' }
+          $identity[0] | Set-Content -LiteralPath 'release-evidence/package-identity.json' -Encoding utf8NoBOM
+      - name: Install those exact bytes on clean Windows and over official Pack 0.3.2
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "pack-v033-production-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $asset = (Resolve-Path 'release-build/Pack-Preview-Setup-0.3.3-x64.exe').Path
+          $before = Get-Content -LiteralPath 'release-evidence/package-identity.json' -Raw | ConvertFrom-Json
+          $binary = Join-Path $work 'payload/Pack.exe'
+          $payload = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          ./scripts/qa-pack-033-upgrade.ps1 -Setup $asset -Binary $binary -Evidence "$pwd/release-evidence/setup"
+          $setupHash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($before.digest -cne "sha256:$setupHash" -or $before.size -ne (Get-Item -LiteralPath $asset).Length -or
+              $payload -ine (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash) { throw 'Verified package bytes changed.' }
+          Write-Host "QA only: verified RC $env:PRODUCTION_SOURCE, SDK $env:NATIVE_SETUP_REV, asset SHA256 $setupHash. No upload or publication."
