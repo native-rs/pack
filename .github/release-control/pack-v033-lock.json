@@ -1,0 +1,22 @@
+{
+  "zip_hash": "3b3c5b85cea201ca5975b62c0a4bd49519030b48fe14f6fb0b0bacdabc12bdce",
+  "zip_size": 5642140,
+  "setup_hash": "e528a38ea638c616c8686befec27c2b64707552396ebd7527ea4acd3c60ba184",
+  "setup_size": 6418909,
+  "sidecar_hash": "a4d402607963eaaecd833f197f93c4d06dc9a1b28b387f40b728ef41ca9d909c",
+  "receipt_hash": "2dec71bce4bb20ff43c6ac7b20bff2b6c8e5f17809f33ad9d53cbad416abbdcd",
+  "pack_hash": "8548e6a27abef28f61f6f0070dc62ecf3533468e8b1a30330f56a70d84d09134",
+  "artifact_id": 16962114806,
+  "run_id": 49717260160,
+  "job_id": 153151930551,
+  "commit": "6179bb71b5170f73eb0946a7f89e9f73a1aaad63",
+  "tree": "d7308db187f2e28645c5ec4c3d580690152f1cf2",
+  "workflow_commit": "cd7e2e1b3f65001a95cabd4dab4a9dd468ad22ee",
+  "stage_branch": "qa/pack-033-setup-receipt",
+  "product_branch": "rc/pack-0.3.3-zero-members",
+  "sdk": "464e45acd02f2d439414db23b2709c9f49af5260",
+  "base": "037454407110ba67fb784d1d1d0adb3ffedd2aaa",
+  "prior_hash": "e04de2a32be7d714ed7dca974d6b81cbbf81728db570108d6be4ecc074a0a5a7",
+  "harness": "b27ce9f8d1a9fec91013aea86a548866e07a78ce",
+  "draft_release_id": 484284973
+}
