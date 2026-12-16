@@ -1,0 +1,90 @@
+name: QA only - Pack 0.3.2 empty 7z members
+on:
+  push:
+    branches: [qa/pack-032-zero-members]
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/qa/pack-032-zero-members'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BASE: 037454407110ba67fb784d1d1d0adb3ffedd2aaa
+      CARGO_TERM_COLOR: never
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify the exact baseline, candidate and QA-only scope
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or !$env:RUNNER_TEMP -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'Disposable hosted Windows runners only'
+          }
+          git merge-base --is-ancestor $env:BASE HEAD
+          if ($LASTEXITCODE) { throw 'Wrong ancestry' }
+          if ((git rev-parse "$($env:BASE)^{tree}") -ne 'd7b0b81f9724bc9f2ce53382124d6b2ce4124aa8') {
+            throw 'Wrong baseline tree'
+          }
+          if ((git rev-parse HEAD:src/parallel.rs) -ne 'a2c60d5db94329c45bc641be9cfd03649706c7e7') {
+            throw 'Unexpected parallel writer'
+          }
+          $allowed = @('src/parallel.rs','scripts/zero-members/check_zero_members.py',
+            'scripts/zero-members/measure_windows.py','.github/workflows/qa-zero-members.yml')
+          $changes = @(git diff --name-only $env:BASE HEAD)
+          if ($LASTEXITCODE -or (Compare-Object $allowed $changes)) { throw 'Unexpected code changes' }
+          git worktree add --detach "$env:RUNNER_TEMP\stable" $env:BASE
+          if ($LASTEXITCODE) { throw 'Failed to prepare the original Pack sources' }
+      - name: Build independent CLIs and exercise candidate tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          if ($LASTEXITCODE) { throw 'Toolchain unavailable' }
+          rustfmt +1.100.1 --edition 2024 --check src/parallel.rs
+          if ($LASTEXITCODE) { throw 'Formatting' }
+          $env:CARGO_TARGET_DIR = "$env:RUNNER_TEMP\base-target"
+          cargo +1.100.1 build --locked --release -p native-pack --manifest-path "$env:RUNNER_TEMP\stable\Cargo.toml"
+          if ($LASTEXITCODE) { throw 'Baseline build' }
+          $env:CARGO_TARGET_DIR = "$env:RUNNER_TEMP\qa-target"
+          cargo +1.100.1 build --locked --release -p native-pack
+          if ($LASTEXITCODE) { throw 'Candidate build' }
+          cargo +1.100.1 test --locked --release -p native-pack
+          if ($LASTEXITCODE) { throw 'Candidate tests' }
+          cargo +1.100.1 clippy --locked --release -p native-pack --all-targets -- -D warnings
+          if ($LASTEXITCODE) { throw 'Candidate lint' }
+      - name: Compare on identical Unicode corpora with official 7-Zip 26.06
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asset = "$env:RUNNER_TEMP\7z2606-extra.7z"
+          Invoke-WebRequest 'https://github.com/ip7z/7zip/releases/download/26.06/7z2606-extra.7z' -OutFile $asset
+          if ((Get-FileHash $asset).Hash -ne '396c180f12d2247c24b0b1fcd482c6fc2a2700f61211ffede1061dd971f5e104') {
+            throw 'Comparator archive hash mismatch'
+          }
+          $unpacker = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $unpacker x -y "-o$env:RUNNER_TEMP" $asset x64/7za.exe
+          if ($LASTEXITCODE) { throw 'Comparator extraction' }
+          $seven = "$env:RUNNER_TEMP\x64\7za.exe"
+          if ((Get-FileHash $seven).Hash -ne 'dd3757f31c97e33776f2590317d4fb12f2da075db3dbb1e3f94d0f2a01d84ffa') {
+            throw 'Comparator binary hash mismatch'
+          }
+          $baseCli = "$env:RUNNER_TEMP\base-target\release\native-pack.exe"
+          $qaCli = "$env:RUNNER_TEMP\qa-target\release\native-pack.exe"
+          python scripts/zero-members/check_zero_members.py $baseCli $qaCli $seven pack-zero-qa.json
+          if ($LASTEXITCODE) { throw 'Compatibility/size check failed' }
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pack-zero-member-measurements
+          path: pack-zero-qa.json
+          if-no-files-found: warn
+          retention-days: 7

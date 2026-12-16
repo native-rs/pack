@@ -17,6 +17,7 @@ pub(super) enum Destination<'a, 'b> {
 enum Block {
     Zip(ZipArchive<Cursor<Vec<u8>>>),
     Seven(PreparedBlock),
+    Empty(Vec<ArchiveEntry>),
 }
 // A worker only opens its current input. Do not copy all uncompressed
 // inputs of a solid block into memory before feeding the encoder.
@@ -85,9 +86,23 @@ fn solid(batch: Vec<Job>) -> io::Result<(Block, u64, u64)> {
     let count = batch.len() as u64;
     let mut total = 0;
     for (path, name, len) in batch {
-        files.push(ArchiveEntry::new_file(&name));
+        let mut entry = ArchiveEntry::new_file(&name);
+        // Keep the entry in file order, but omit a substream for zero-length
+        // files. The corresponding reader still probes EOF to detect growth.
+        entry.has_stream = len != 0;
+        files.push(entry);
         readers.push(SourceReader::new(SolidInput::new(path, len)));
         total += len;
+    }
+    if total == 0 {
+        // A 7z folder must have at least one substream. Emit these entries
+        // as ordinary no-stream files after checking they are still empty.
+        for reader in &mut readers {
+            if reader.read(&mut [0u8; 1])? != 0 {
+                return Err(invalid("Исходный файл изменился"));
+            }
+        }
+        return Ok((Block::Empty(files), 0, count));
     }
     let methods = std::sync::Arc::new(vec![Lzma2Options::from_level(0).into()]);
     let block = prepare_block(methods, files, readers).map_err(|error| match error {
@@ -146,7 +161,7 @@ pub(super) fn batch(
             check_cancelled(cancelled)?;
             let (path, name) = &queue[index - 1];
             let meta = path.symlink_metadata()?;
-            if !meta.is_file() || meta.len() > CHUNK - size || (seven && meta.len() == 0) {
+            if !meta.is_file() || meta.len() > CHUNK - size {
                 break;
             }
             #[cfg(windows)]
@@ -229,6 +244,14 @@ pub(super) fn batch(
                         .push_prepared_block(chunk)
                         .map_err(io::Error::other)?;
                 }
+                (Destination::Seven(writer), Block::Empty(files)) => {
+                    for entry in files {
+                        check_cancelled(cancelled)?;
+                        writer
+                            .push_archive_entry(entry, None::<io::Empty>)
+                            .map_err(io::Error::other)?;
+                    }
+                }
                 _ => unreachable!("single format per archive"),
             }
             current.bytes += bytes;
@@ -279,6 +302,104 @@ mod tests {
         };
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "Исходный файл изменился");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_length_sources_must_still_reach_eof() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("grown");
+        fs::write(&path, [1])?;
+        for mixed in [false, true] {
+            let mut group = vec![(path.clone(), "expected-empty".into(), 0)];
+            if mixed {
+                group.push((path.clone(), "ordinary".into(), 1));
+            }
+            let Err(error) = solid(group) else {
+                panic!("a previously empty file grew");
+            };
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_empty_members_have_no_stream_and_no_phantom_block() -> io::Result<()> {
+        use sevenz_rust2::{ArchiveReader, Password};
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir()?;
+        // Two groups: empty entries at each end and between real streams,
+        // followed by a group of only empty files. Force two workers even on CI.
+        let lengths = [0usize, 3, 0, 7, 0, 0, 0, 0, 0, 0];
+        let mut jobs = Vec::new();
+        for (i, len) in lengths.iter().copied().enumerate() {
+            let name = format!("{i:02} — Накладная 東京.xml");
+            let path = dir.path().join(&name);
+            fs::write(&path, vec![i as u8; len])?;
+            jobs.push((path, name));
+        }
+        let output = dir.path().join("members.7z");
+        let mut file = File::create(&output)?;
+        let mut writer = ArchiveWriter::new(&mut file).map_err(io::Error::other)?;
+        let mut queue = jobs.iter().rev().cloned().collect();
+        let mut stats = Progress::default();
+        assert!(batch(
+            &mut queue,
+            &mut HashSet::new(),
+            Destination::Seven(&mut writer),
+            &mut stats,
+            &|| false,
+            &mut |_| {},
+            2,
+        )?);
+        assert!(queue.is_empty());
+        assert_eq!(
+            stats,
+            Progress {
+                files: 10,
+                bytes: 10
+            }
+        );
+        writer.finish()?;
+        drop(file);
+        let reader = ArchiveReader::new(File::open(&output)?, Password::empty())
+            .map_err(io::Error::other)?;
+        let archive = reader.archive();
+        assert_eq!(archive.blocks.len(), 1);
+        assert_eq!(archive.files.len(), jobs.len());
+        for ((entry, (_, name)), len) in archive.files.iter().zip(&jobs).zip(lengths) {
+            assert_eq!(entry.name(), name);
+            assert!(!entry.is_directory());
+            assert_eq!(entry.has_stream(), len != 0);
+            assert_eq!(entry.size(), len as u64);
+        }
+        let dest = dir.path().join("out");
+        assert_eq!(extract(&output, &dest, || false, |_| {})?, stats);
+        for (path, name) in &jobs {
+            assert_eq!(fs::read(path)?, fs::read(dest.join(name))?);
+        }
+        let partial = dir.path().join("partial");
+        let stop = Cell::new(false);
+        let error = extract(
+            &output,
+            &partial,
+            || stop.get(),
+            |event| {
+                if event.files == 1 {
+                    stop.set(true);
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Interrupted);
+        let finished: Vec<_> = fs::read_dir(partial)?.collect::<io::Result<_>>()?;
+        assert_eq!(finished.len(), 1);
+        let path = finished[0].path();
+        assert_eq!(
+            fs::read(&path)?,
+            fs::read(dir.path().join(path.file_name().unwrap()))?
+        );
         Ok(())
     }
 }
