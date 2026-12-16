@@ -1,0 +1,31 @@
+name: Pack visibility in the exact shipped Hub 0.6.6 GUI
+
+on:
+  push:
+    branches: [qa/pack-hub-066-visibility]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/qa/pack-hub-066-visibility'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [none, sdk032, sdk033, inno010]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: ./scripts/qa-pack-hub-066-visibility.ps1 -Case ${{ matrix.case }}
+        shell: pwsh
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: hub-gui-${{ matrix.case }}
+          path: hub-gui-evidence/
+          if-no-files-found: warn
+          retention-days: 7
