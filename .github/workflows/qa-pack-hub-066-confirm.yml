@@ -1,0 +1,31 @@
+name: Pack upgrade download and confirmation through exact Hub 0.6.6
+
+on:
+  push:
+    branches: [qa/hub-066-pack-032-confirm]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/qa/hub-066-pack-032-confirm'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [sdk032]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: ./scripts/qa-pack-gui-confirm.ps1 -Case ${{ matrix.case }}
+        shell: pwsh
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: shipped-hub-check-${{ matrix.case }}
+          path: hub-gui-evidence/
+          if-no-files-found: warn
+          retention-days: 7
