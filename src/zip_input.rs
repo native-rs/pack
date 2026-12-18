@@ -132,6 +132,43 @@ mod tests {
     }
 
     #[test]
+    fn preflight_then_extract_keeps_contents_across_buffer_edges() -> io::Result<()> {
+        use std::{fs, io::Write};
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("sample.zip");
+        let dest = temp.path().join("unpacked");
+        let mut writer = ZipWriter::new(fs::File::create(&path)?);
+        let mut expected = Vec::new();
+        for (i, n) in [0, 3, WINDOW - 1, WINDOW, WINDOW + 1, WINDOW * 5 + 13, 57]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("folder/{i}.bin");
+            let data: Vec<u8> = (0..n).map(|p| ((p * 19 + i) % 253) as u8).collect();
+            let method = if i % 2 == 0 {
+                CompressionMethod::Stored
+            } else {
+                CompressionMethod::Deflated
+            };
+            writer.start_file(
+                &name,
+                SimpleFileOptions::default().compression_method(method),
+            )?;
+            writer.write_all(&data)?;
+            expected.push((name, data));
+        }
+        writer.finish()?;
+        let progress = crate::extract(&path, &dest, || false, |_| {})?;
+        assert_eq!(progress.files, expected.len() as u64);
+        for (name, data) in expected {
+            assert_eq!(fs::read(dest.join(name))?, data);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn short_and_long_seeks_keep_correct_file_positions() -> io::Result<()> {
         let bytes: Vec<_> = (0..WINDOW * 3).map(|i| (i % 251) as u8).collect();
         let mut disk = Cursor::new(bytes.as_slice());

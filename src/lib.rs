@@ -228,7 +228,9 @@ fn unpack_observed(
     let mut input = File::open(archive)?;
     let fmt = Format::from_path(archive).unwrap_or(Format::Zip);
     let mut zip = if fmt == Format::Zip {
-        Some(ZipArchive::new(input.try_clone()?).map_err(zip_error)?)
+        // Reuse the bounded reader used by inspect; preflight and decode share
+        // this handle and still visit every member and validate its contents.
+        Some(ZipArchive::new(ZipInput::new(input.try_clone()?)?).map_err(zip_error)?)
     } else {
         None
     };
