@@ -60,8 +60,12 @@ jobs:
           $m | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifest -Encoding utf8NoBOM
           $dist=(New-Item -ItemType Directory dist).FullName
           $setup="$dist/Pack-Preview-Setup-0.3.4-x64.exe"
-          & ./checked-sdk/target/release/native-setup.exe pack --manifest $manifest --payload $payload --out $setup --level 4
-          if($LASTEXITCODE){throw 'Packing failed'}
+          $argsList=@('pack','--manifest',('"{0}"' -f $manifest),'--payload',('"{0}"' -f $payload),'--out',('"{0}"' -f $setup),'--level','4')
+          $packer=Start-Process -FilePath "$pwd/checked-sdk/target/release/native-setup.exe" -ArgumentList $argsList -Wait -PassThru -RedirectStandardError "$env:RUNNER_TEMP/packing-error.txt"
+          if($packer.ExitCode -ne 0 -or !(Test-Path -LiteralPath $setup)){
+            Get-Content -LiteralPath "$env:RUNNER_TEMP/packing-error.txt"
+            throw "Packing failed ($($packer.ExitCode))"
+          }
           $assetHash=(Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
           "$assetHash  Pack-Preview-Setup-0.3.4-x64.exe" | Set-Content -LiteralPath "$setup.sha256" -Encoding ascii
           "PACK_DESIGN_SETUP=$setup" | Add-Content $env:GITHUB_ENV
