@@ -1966,6 +1966,7 @@ impl PackWindow {
                             "Добавить «Открыть в Pack»"
                         },
                         None,
+                        Cmd::ArchiveMenu,
                         self.open_menu_enabled.is_none() || self.job.is_some(),
                         3,
                     ));
