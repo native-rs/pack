@@ -299,7 +299,8 @@ impl PackWindow {
             format_focus: cx.focus_handle().tab_stop(true),
             dismiss_focus: cx.focus_handle().tab_stop(true),
         };
-        cx.set_global(this.theme(window));
+        let theme = this.theme(window, cx);
+        cx.set_global(theme);
         this.open_focus.focus(window, cx);
         if let Some(path) = initial {
             this.load(path, false, window, cx);
