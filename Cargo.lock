@@ -3327,7 +3327,6 @@ dependencies = [
  "native-contracts",
  "native-pack",
  "native-ui",
- "unicode-segmentation",
  "windows-sys 0.61.2",
 ]
 
