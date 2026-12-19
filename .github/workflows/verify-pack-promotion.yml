@@ -1,0 +1,28 @@
+name: Verify Pack release artifacts (read only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [review/pack-0.3.4-publisher]
+    paths: ['distribution/pack/**','.github/workflows/verify-pack-promotion.yml','.github/workflows/promote-pack.yml']
+permissions: {actions: read, contents: read}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Test release and failure states without network writes
+        run: python3 -m unittest discover -s distribution/pack -p 'test_promote.py' -v
+      - name: Read the approved candidate, check provenance and both release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 distribution/pack/verify.py distribution/pack/v0.3.4.json "$RUNNER_TEMP/verified"
+      - name: Retain the exact already-tested files (no rebuild, tag, or publish)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-pack-files-${{ github.sha }}
+          path: ${{ runner.temp }}/verified
+          if-no-files-found: error
+          retention-days: 7
