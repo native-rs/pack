@@ -224,6 +224,15 @@ fn unpack_observed(
     available: impl FnOnce(&Path) -> Option<u64>,
     mut stage: impl FnMut(ExtractStage),
 ) -> io::Result<(Progress, PathBuf)> {
+    use std::time::{Duration, Instant};
+    let all = Instant::now();
+    let mut dirs = Duration::ZERO;
+    let mut opens = Duration::ZERO;
+    let mut writes = Duration::ZERO;
+    let mut flushes = Duration::ZERO;
+    let mut publishes = Duration::ZERO;
+    let mut closes = Duration::ZERO;
+    let mut zips = Duration::ZERO;
     check_cancelled(&cancelled)?;
     let mut input = File::open(archive)?;
     let fmt = Format::from_path(archive).unwrap_or(Format::Zip);
@@ -305,6 +314,7 @@ fn unpack_observed(
             "Недостаточно места для распаковки. Освободи место на диске",
         ));
     }
+    let preflight = all.elapsed();
     stage(ExtractStage::Prepared {
         bytes: required,
         files: paths.iter().filter(|(_, dir, _)| !dir).count() as u64,
@@ -329,8 +339,13 @@ fn unpack_observed(
             return fs::create_dir_all(&target);
         }
         let parent = target.parent().unwrap_or(&destination);
+        let t = Instant::now();
         fs::create_dir_all(parent)?;
+        dirs += t.elapsed();
+        let t = Instant::now();
         let mut temporary = NamedTempFile::new_in(parent)?;
+        opens += t.elapsed();
+        let t = Instant::now();
         let initial_bytes = current.bytes;
         transfer(
             &mut item.take(size.saturating_add(1)),
@@ -345,18 +360,28 @@ fn unpack_observed(
         if current.bytes - initial_bytes != size {
             return Err(invalid("Размер извлечённого файла не совпадает с архивом"));
         }
+        writes += t.elapsed();
+        let t = Instant::now();
         temporary.as_file().sync_data()?;
+        flushes += t.elapsed();
         check_cancelled(&cancelled)?;
-        temporary
+        let t = Instant::now();
+        let persisted = temporary
             .persist_noclobber(target)
             .map_err(|error| error.error)?;
+        publishes += t.elapsed();
+        let t = Instant::now();
+        drop(persisted);
+        closes += t.elapsed();
         current.files += 1;
         progress(current);
         Ok(())
     };
     if let Some(mut zip) = zip.take() {
         for i in 0..zip.len() {
+            let t = Instant::now();
             let mut item = zip.by_index(i).map_err(zip_error)?;
+            zips += t.elapsed();
             write_entry(&mut item, None)?;
         }
     } else if matches!(fmt, Format::Rar | Format::Seven) {
@@ -371,6 +396,9 @@ fn unpack_observed(
     if paths.len() != 0 {
         return Err(invalid("Архив изменился"));
     }
+    let values = [all.elapsed(), preflight, dirs, opens, writes, flushes, publishes, closes, zips];
+    let times = values.map(|d| d.as_secs_f64()*1000.);
+    eprintln!("PHASE {:?}", times);
     Ok((current, destination))
 }
 
