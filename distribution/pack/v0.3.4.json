@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "tag": "v0.3.4",
+  "version": "0.3.4",
+  "release_commit": "5fb2a0b391af439eee4f8070084f3c47b713beb4",
+  "release_tree": "4a6390a9b45273104138266b721141d56e4f1e67",
+  "expected_previous_latest": "v0.3.3",
+  "expected_previous_commit": "6179bb71b5170f73eb0946a7f89e9f73a1aaad63",
+  "payload_sha256": "9fb80f7c60d9a8a8294cb4dea666f02011546d858f5470349db30ad0f3b3bb1f",
+  "source": {
+    "repository": "native-rs/pack",
+    "run": 50467148191,
+    "workflow": ".github/workflows/pack-034-qa.yml",
+    "commit": "46e9c1d8735a4129177989bbd108a3fceefdd3de",
+    "steps": [
+      "Build exact desktop and standard installer, without publishing",
+      "Upgrade exact public 0.3.3 including locked-uninstaller rollback and normal packaged UI",
+      "Recheck installed context-menu ownership on identical candidate bytes"
+    ],
+    "qa_only_paths": [
+      ".github/workflows/pack-034-qa.yml",
+      "scripts/test-034-menu.ps1",
+      "scripts/test-034-upgrade.ps1"
+    ],
+    "records": {
+      "upgrade": "pack-034-upgrade/upgrade.json",
+      "menu": "pack-034-menu/pack-explorer.json",
+      "ui": "pack-034-upgrade/candidate/redesign-smoke.json",
+      "bridge": "pack-034-upgrade/bridge/sample.json"
+    },
+    "proof": {
+      "id": 17300963999,
+      "name": "Pack-0.3.4-upgrade-and-ownership",
+      "size": 205909,
+      "sha256": "f5af4f09d15bbdcecff7889d121f51243f310fc4905d4c222149b4a505405fd3"
+    },
+    "package": {
+      "id": 17300679945,
+      "name": "Pack-0.3.4-verified-not-published",
+      "size": 7177049,
+      "sha256": "29f8d97fa1732511dd4e687b1f8be1669ab6a9e599ef962f22d88921d66969d1"
+    }
+  },
+  "runtime_sdk": "464e45acd02f2d439414db23b2709c9f49af5260",
+  "installer_sdk": "ce83cf32bd270f14505bee9d480e92d883aa3488",
+  "design": "2ad196d9a4d106831f4df29f02643071a7b9f803",
+  "assets": {
+    "Pack-Preview-Setup-0.3.4-x64.exe": {
+      "bytes": 8042757,
+      "sha256": "d83aa632864b503f84b52d7180ed5d9b5c93e38bf77ad87d3d1532074d1ecee7"
+    },
+    "Pack-Preview-Setup-0.3.4-x64.exe.sha256": {
+      "bytes": 100,
+      "sha256": "3809fa10fb94cea9478a6cbc7b73f5e80de63fcf9b4d025d845a7cefb0a40f6f"
+    }
+  }
+}

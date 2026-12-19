@@ -1,0 +1,54 @@
+name: Publish separately approved Pack release
+on:
+  push:
+    branches: [main]
+    paths: ['distribution/pack/promotions/*.md']
+permissions: {}
+concurrency:
+  group: verified-pack-promotion
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {contents: read, actions: read}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require only one new opt-in marker and validate the tested candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(python3 distribution/pack/promote.py verify-marker -)"
+          python3 distribution/pack/verify.py "distribution/pack/$tag.json" "$RUNNER_TEMP/pack-assets"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: approved-pack-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pack-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {contents: write, actions: read}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: approved-pack-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pack-assets/
+      - name: Stage a new draft, verify each uploaded digest, then publish regular Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 distribution/pack/promote.py publish "$RUNNER_TEMP/pack-assets"
