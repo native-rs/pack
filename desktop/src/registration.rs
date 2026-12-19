@@ -48,7 +48,7 @@ fn remove_if_owned(marker: &Path, owner: &Path) -> io::Result<()> {
         return Ok(());
     }
     let info = FILE_DISPOSITION_INFO {
-        DeleteFile: true.into(),
+        DeleteFile: true,
     };
     // SAFETY: the live file handle has DELETE access, and info is the documented buffer.
     if unsafe {
