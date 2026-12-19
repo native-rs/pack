@@ -8,5 +8,6 @@
   "arp": "native.Pack.Preview_is1",
   "display": "Pack Preview",
   "register": ["--native-register"],
+  "unregister": ["--native-unregister"],
   "obsolete": ["WebView2Loader.dll"]
 }
