@@ -12,8 +12,8 @@ use gpui::{prelude::*, *};
 use native_contracts::{Action, read_frame};
 use native_pack::{ExtractStage, Format, Progress, create, extract_beside_observed, inspect};
 use native_ui::{
-    Button, ColorScheme, Interaction, Rgb,
-    gpui_kit::{NativeTheme, gpui_rgb, gpui_rgba},
+    ButtonKind as Button, ColorScheme, Control, Interaction, Material, Profile, Rgb, ThemeMode,
+    gpui_kit::{NativeTheme, Progress as DesignProgress, dip, gpui_rgb, gpui_rgba, init, painted},
 };
 
 #[path = "archive_view.rs"]
@@ -69,6 +69,11 @@ pub fn run() {
         path => path.map(PathBuf::from),
     };
     gpui_platform::application().run(move |cx| {
+        // SDK owns the profile and painter; Pack keeps its own archive layout and text editing.
+        init(
+            design_profile(native_contracts::core::preferences("native.pack").theme),
+            cx,
+        );
         text_input::bind_keys(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -1102,17 +1107,32 @@ fn stack() -> Div {
     div().flex().min_w_0().flex_col()
 }
 
+fn design_profile(theme: native_contracts::core::Theme) -> Profile {
+    let mode = match theme {
+        native_contracts::core::Theme::System => ThemeMode::System,
+        native_contracts::core::Theme::Light => ThemeMode::Light,
+        native_contracts::core::Theme::Dark => ThemeMode::Dark,
+    };
+    Profile {
+        mode,
+        material: Material::Solid,
+        ..Profile::DEFAULT
+    }
+}
+
 impl PackWindow {
-    fn theme(&self, window: &Window) -> NativeTheme {
-        let scheme = match self.core_theme {
-            native_contracts::core::Theme::Light => ColorScheme::Light,
-            native_contracts::core::Theme::Dark => ColorScheme::Dark,
-            native_contracts::core::Theme::System => match window.appearance() {
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => ColorScheme::Dark,
-                _ => ColorScheme::Light,
-            },
-        };
-        NativeTheme::new(scheme)
+    fn theme(&self, window: &Window, cx: &App) -> NativeTheme {
+        let profile = design_profile(self.core_theme);
+        let system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let current = NativeTheme::get(cx);
+        if current.profile == profile && current.scheme == profile.mode.scheme(system_dark) {
+            current
+        } else {
+            NativeTheme::resolve(profile, system_dark)
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn button(
@@ -1128,7 +1148,9 @@ impl PackWindow {
         w: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let c = theme.tokens.colors;
+        let tokens = theme.tokens;
+        let c = tokens.colors;
+        let control = Control::Button(kind);
         let state = Interaction {
             disabled,
             keyboard_focus: !disabled
@@ -1136,43 +1158,33 @@ impl PackWindow {
                 && focus.is_some_and(|f| f.is_focused(w)),
             ..Default::default()
         };
-        let data = theme.tokens.button(kind, state);
-        let hover = theme.tokens.button(
-            kind,
+        let data = tokens.paint(control, state);
+        let hover = tokens.paint(
+            control,
             Interaction {
                 hovered: true,
                 ..state
             },
         );
-        let active = theme.tokens.button(
-            kind,
+        let active = tokens.paint(
+            control,
             Interaction {
                 pressed: true,
                 ..state
             },
         );
         let label = title.into();
-        let mut button = row()
-            .id(id)
-            .h(px(31.))
-            .flex_shrink_0()
-            .gap(px(7.))
-            .px(px(9.))
-            .rounded(px(6.))
-            .bg(gpui_rgb(data.fill))
-            .text_color(gpui_rgb(data.text));
-        if matches!(kind, Button::Quiet | Button::Primary) {
-            button = button
-                .border_1()
-                .border_color(gpui_rgb(if kind == Button::Primary {
-                    data.fill
-                } else {
-                    c.edge
-                }));
-        }
-        if state.keyboard_focus {
-            button = button.border_1().border_color(gpui_rgb(c.focus));
-        }
+        let mut button = painted(
+            row()
+                .id(id)
+                .h(dip(tokens.metrics.button_height))
+                .flex_shrink_0()
+                .gap(dip(tokens.metrics.gap_sm))
+                .px(dip(tokens.metrics.gap_md))
+                .rounded(dip(tokens.metrics.control_radius)),
+            data,
+            &tokens,
+        );
         if let Some(asset) = glyph {
             button = button.child(icon(asset, data.text, 16.));
         }
@@ -1185,8 +1197,8 @@ impl PackWindow {
             }
             button = button
                 .cursor_pointer()
-                .hover(move |e| e.bg(gpui_rgb(hover.fill)))
-                .active(move |e| e.bg(gpui_rgb(active.fill)))
+                .hover(move |e| e.bg(gpui_rgb(hover.fill.over(c.paper))))
+                .active(move |e| e.bg(gpui_rgb(active.fill.over(c.paper))))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.act(action, w, cx);
                     cx.stop_propagation();
@@ -1510,61 +1522,81 @@ impl PackWindow {
                 let (name, suffix) = suffix_parts.map_or((n.name.as_str(), None), |(stem, ext)| {
                     (stem, Some(format!(".{ext}")))
                 });
+                let rest = t.tokens.paint(
+                    Control::Row,
+                    Interaction {
+                        selected,
+                        ..Default::default()
+                    },
+                );
+                let hover = t.tokens.paint(
+                    Control::Row,
+                    Interaction {
+                        hovered: true,
+                        ..Default::default()
+                    },
+                );
                 Some(
-                    row()
-                        .id(("file", id))
-                        .h(px(32.))
-                        .w_full()
-                        .rounded(px(4.))
-                        .when(selected, |d| d.bg(gpui_rgb(c.selected)))
-                        .when(!selected, |d| d.hover(move |d| d.bg(gpui_rgb(c.hover))))
-                        .child(
-                            row()
-                                .flex_1()
-                                .gap(px(8.))
-                                .px(px(6.))
-                                .child(file_symbol(n))
-                                .child(
-                                    row()
-                                        .min_w_0()
-                                        .child(div().min_w_0().truncate().child(name.to_owned()))
-                                        .when_some(suffix, |d, s| {
-                                            d.child(div().flex_shrink_0().child(s))
-                                        }),
+                    painted(
+                        row()
+                            .id(("file", id))
+                            .h(dip(t.tokens.metrics.row_height))
+                            .w_full()
+                            .rounded(dip(t.tokens.metrics.control_radius)),
+                        rest,
+                        &t.tokens,
+                    )
+                    .when(!selected, |d| {
+                        d.hover(move |d| d.bg(gpui_rgb(hover.fill.over(c.paper))))
+                    })
+                    .child(
+                        row()
+                            .flex_1()
+                            .gap(px(8.))
+                            .px(px(6.))
+                            .child(file_symbol(n))
+                            .child(
+                                row()
+                                    .min_w_0()
+                                    .child(div().min_w_0().truncate().child(name.to_owned()))
+                                    .when_some(suffix, |d, s| {
+                                        d.child(div().flex_shrink_0().child(s))
+                                    }),
+                            )
+                            .when_some(sub, |d, s| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(gpui_rgb(c.muted))
+                                        .child(format!("· {s}")),
                                 )
-                                .when_some(sub, |d, s| {
-                                    d.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(gpui_rgb(c.muted))
-                                            .child(format!("· {s}")),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .w(px(137.))
-                                .flex_shrink_0()
-                                .pl(px(6.))
-                                .truncate()
-                                .text_color(gpui_rgb(c.muted))
-                                .child(file_type(n)),
-                        )
-                        .child(
-                            div()
-                                .w(px(88.))
-                                .flex_shrink_0()
-                                .pr(px(10.))
-                                .text_right()
-                                .text_color(gpui_rgb(c.muted))
-                                .child(if n.is_dir {
-                                    "—".into()
-                                } else {
-                                    format_size(n.size)
-                                }),
-                        )
-                        .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(137.))
+                            .flex_shrink_0()
+                            .pl(px(6.))
+                            .truncate()
+                            .text_color(gpui_rgb(c.muted))
+                            .child(file_type(n)),
+                    )
+                    .child(
+                        div()
+                            .w(px(88.))
+                            .flex_shrink_0()
+                            .pr(px(10.))
+                            .text_right()
+                            .text_color(gpui_rgb(c.muted))
+                            .child(if n.is_dir {
+                                "—".into()
+                            } else {
+                                format_size(n.size)
+                            }),
+                    )
+                    .on_click(cx.listener(
+                        move |this, event: &ClickEvent, w, cx| {
                             this.selected = Some(index);
                             this.list_focus.focus(w, cx);
                             if event.click_count() > 1 {
@@ -1572,7 +1604,8 @@ impl PackWindow {
                             } else {
                                 cx.notify();
                             }
-                        })),
+                        },
+                    )),
                 )
             })
             .collect()
@@ -1788,7 +1821,7 @@ impl PackWindow {
                                 cx,
                             )),
                     )
-                    .when_some(ratio, |d, p| d.child(t.progress(p))),
+                    .when_some(ratio, |d, p| d.child(DesignProgress::new(Some(p)))),
             );
         }
         self.notice.as_ref().map(|notice| {
@@ -2122,14 +2155,20 @@ impl PackWindow {
 
 impl Render for PackWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme(w);
+        let t = self.theme(w, cx);
         if cx
             .try_global::<NativeTheme>()
-            .is_none_or(|current| current.scheme != t.scheme)
+            .is_none_or(|current| current.scheme != t.scheme || current.profile != t.profile)
         {
             cx.set_global(t);
         }
-        t.window_surface()
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_color(gpui_rgb(t.tokens.colors.ink))
+            .font_family(t.tokens.typography.family)
+            .text_size(dip(t.tokens.typography.body_size))
             .relative()
             .track_focus(&self.window_focus)
             .bg(gpui_rgb(t.tokens.colors.canvas))

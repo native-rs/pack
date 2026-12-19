@@ -12,7 +12,7 @@ gpui_platform = "=0.3.0"
 unicode-segmentation = "1"
 native-contracts = { path = "../vendor/native-sdk/crates/native-contracts" }
 native-pack = { path = ".." }
-native-ui = { path = "../vendor/native-sdk/crates/native-ui", features = ["gpui"] }
+native-ui = { git = "https://github.com/native-rs/sdk", rev = "464e45acd02f2d439414db23b2709c9f49af5260", features = ["gpui"] }
 
 [build-dependencies]
 embed-resource = "3"
