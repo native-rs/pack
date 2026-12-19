@@ -12,17 +12,22 @@ use gpui::{prelude::*, *};
 use native_contracts::{Action, read_frame};
 use native_pack::{ExtractStage, Format, Progress, create, extract_beside_observed, inspect};
 use native_ui::{
-    Button, ColorScheme, Interaction, Rgb,
-    gpui_kit::{NativeTheme, gpui_rgb, gpui_rgba},
+    ButtonKind as Button, ColorScheme, Control, Interaction, Material, Profile, Rgb, ThemeMode,
+    gpui_kit::{
+        InputEvent, InputState, NativeTheme, Progress as DesignProgress, dip, gpui_rgb, gpui_rgba,
+        init, painted,
+    },
 };
+
+#[path = "open_menu.rs"]
+mod open_menu;
+#[path = "registration.rs"]
+mod registration;
 
 #[path = "archive_view.rs"]
 mod archive_view;
-#[path = "text_input.rs"]
-mod text_input;
 
 use archive_view::{ArchiveView, Id, ROOT, Sort};
-use text_input::{InputEvent, InputState};
 
 macro_rules! glyph {
     ($name:literal) => {
@@ -50,6 +55,18 @@ pub fn run() {
                 native_contracts::runtime::register_self("native.pack").is_err(),
             ));
         }
+        Some(arg) if arg == "--windows-open-menu-on" || arg == "--windows-open-menu-off" => {
+            std::process::exit(i32::from(
+                open_menu::set_enabled(arg == "--windows-open-menu-on").is_err(),
+            ));
+        }
+        Some(arg) if arg == "--native-unregister" => {
+            std::process::exit(i32::from(
+                open_menu::set_enabled(false)
+                    .and_then(|()| registration::unregister_self())
+                    .is_err(),
+            ));
+        }
         Some(arg) if arg == "--native-request" => {
             let request = read_frame(&mut io::stdin().lock()).unwrap_or_else(|err| {
                 eprintln!("Pack: {err}");
@@ -69,7 +86,11 @@ pub fn run() {
         path => path.map(PathBuf::from),
     };
     gpui_platform::application().run(move |cx| {
-        text_input::bind_keys(cx);
+        // SDK owns the profile, painter and text input; Pack keeps its archive layout.
+        init(
+            design_profile(native_contracts::core::preferences("native.pack").theme),
+            cx,
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -191,6 +212,7 @@ enum Cmd {
     ResultFolder,
     CloseArchive,
     ShowFormats,
+    ArchiveMenu,
     Dismiss,
     ConfirmClose,
     FormatMenu,
@@ -219,6 +241,7 @@ struct PackWindow {
     _name_subscription: Subscription,
     job: Option<Job>,
     notice: Option<Notice>,
+    open_menu_enabled: Option<bool>,
     draft: Option<Draft>,
     picking: bool,
     close_after_cancel: bool,
@@ -277,6 +300,7 @@ impl PackWindow {
             _name_subscription: name_subscription,
             job: None,
             notice: None,
+            open_menu_enabled: None,
             draft: None,
             picking: false,
             close_after_cancel: false,
@@ -294,7 +318,8 @@ impl PackWindow {
             format_focus: cx.focus_handle().tab_stop(true),
             dismiss_focus: cx.focus_handle().tab_stop(true),
         };
-        cx.set_global(this.theme(window));
+        let theme = this.theme(window, cx);
+        cx.set_global(theme);
         this.open_focus.focus(window, cx);
         if let Some(path) = initial {
             this.load(path, false, window, cx);
@@ -775,7 +800,12 @@ impl PackWindow {
         match action {
             Cmd::Open => self.choose_archive(w, cx),
             Cmd::New if !self.busy() => self.menu = (menu != Some(Menu::New)).then_some(Menu::New),
-            Cmd::More => self.menu = (menu != Some(Menu::More)).then_some(Menu::More),
+            Cmd::More => {
+                self.menu = (menu != Some(Menu::More)).then_some(Menu::More);
+                if self.menu.is_some() {
+                    self.open_menu_enabled = open_menu::enabled().ok();
+                }
+            }
             Cmd::Sources(folders) => self.choose_sources(folders, w, cx),
             Cmd::Save => self.choose_destination(w, cx),
             Cmd::Extract => self.extract_archive(w, cx),
@@ -800,6 +830,16 @@ impl PackWindow {
             Cmd::ShowFormats => {
                 self.modal = Some(Modal::Formats);
                 self.dismiss_focus.focus(w, cx);
+            }
+            Cmd::ArchiveMenu if self.job.is_none() => {
+                if let Some(previous) = self.open_menu_enabled {
+                    match open_menu::set_enabled(!previous) {
+                        Ok(()) if previous => self.message(Tone::Success, "Пункт отключён", "Обычное открытие архивов не изменилось.".into(), None),
+                        Ok(()) => self.message(Tone::Success, "Пункт добавлен", "В Проводнике: ПКМ по архиву → «Показать дополнительные параметры» → «Открыть в Pack».".into(), None),
+                        Err(err) => self.message(Tone::Error, "Не удалось изменить меню", err.to_string(), None),
+                    }
+                    self.open_menu_enabled = open_menu::enabled().ok();
+                }
             }
             Cmd::Dismiss => {
                 self.modal = None;
@@ -876,7 +916,7 @@ impl PackWindow {
         if let Some(menu) = self.menu {
             let count = match menu {
                 Menu::New => 2,
-                Menu::More => 3,
+                Menu::More => 4,
                 Menu::Format => FORMATS.len(),
             };
             if matches!(k, "down" | "up") {
@@ -895,10 +935,19 @@ impl PackWindow {
             {
                 let cmd = match menu {
                     Menu::New => Cmd::Sources(i == 1),
-                    Menu::More => [Cmd::CopyPath, Cmd::CloseArchive, Cmd::ShowFormats][i],
+                    Menu::More => [
+                        Cmd::CopyPath,
+                        Cmd::CloseArchive,
+                        Cmd::ShowFormats,
+                        Cmd::ArchiveMenu,
+                    ][i],
                     Menu::Format => Cmd::Format(i),
                 };
-                if menu != Menu::More || i == 2 || self.document.is_some() && self.job.is_none() {
+                if menu != Menu::More
+                    || i == 2
+                    || (i == 3 && self.open_menu_enabled.is_some() && self.job.is_none())
+                    || (i < 2 && self.document.is_some() && self.job.is_none())
+                {
                     self.act(cmd, w, cx);
                 }
                 cx.stop_propagation();
@@ -1102,17 +1151,32 @@ fn stack() -> Div {
     div().flex().min_w_0().flex_col()
 }
 
+fn design_profile(theme: native_contracts::core::Theme) -> Profile {
+    let mode = match theme {
+        native_contracts::core::Theme::System => ThemeMode::System,
+        native_contracts::core::Theme::Light => ThemeMode::Light,
+        native_contracts::core::Theme::Dark => ThemeMode::Dark,
+    };
+    Profile {
+        mode,
+        material: Material::Solid,
+        ..Profile::DEFAULT
+    }
+}
+
 impl PackWindow {
-    fn theme(&self, window: &Window) -> NativeTheme {
-        let scheme = match self.core_theme {
-            native_contracts::core::Theme::Light => ColorScheme::Light,
-            native_contracts::core::Theme::Dark => ColorScheme::Dark,
-            native_contracts::core::Theme::System => match window.appearance() {
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => ColorScheme::Dark,
-                _ => ColorScheme::Light,
-            },
-        };
-        NativeTheme::new(scheme)
+    fn theme(&self, window: &Window, cx: &App) -> NativeTheme {
+        let profile = design_profile(self.core_theme);
+        let system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let current = NativeTheme::get(cx);
+        if current.profile == profile && current.scheme == profile.mode.scheme(system_dark) {
+            current
+        } else {
+            NativeTheme::resolve(profile, system_dark)
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn button(
@@ -1128,7 +1192,9 @@ impl PackWindow {
         w: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let c = theme.tokens.colors;
+        let tokens = theme.tokens;
+        let c = tokens.colors;
+        let control = Control::Button(kind);
         let state = Interaction {
             disabled,
             keyboard_focus: !disabled
@@ -1136,43 +1202,33 @@ impl PackWindow {
                 && focus.is_some_and(|f| f.is_focused(w)),
             ..Default::default()
         };
-        let data = theme.tokens.button(kind, state);
-        let hover = theme.tokens.button(
-            kind,
+        let data = tokens.paint(control, state);
+        let hover = tokens.paint(
+            control,
             Interaction {
                 hovered: true,
                 ..state
             },
         );
-        let active = theme.tokens.button(
-            kind,
+        let active = tokens.paint(
+            control,
             Interaction {
                 pressed: true,
                 ..state
             },
         );
         let label = title.into();
-        let mut button = row()
-            .id(id)
-            .h(px(31.))
-            .flex_shrink_0()
-            .gap(px(7.))
-            .px(px(9.))
-            .rounded(px(6.))
-            .bg(gpui_rgb(data.fill))
-            .text_color(gpui_rgb(data.text));
-        if matches!(kind, Button::Quiet | Button::Primary) {
-            button = button
-                .border_1()
-                .border_color(gpui_rgb(if kind == Button::Primary {
-                    data.fill
-                } else {
-                    c.edge
-                }));
-        }
-        if state.keyboard_focus {
-            button = button.border_1().border_color(gpui_rgb(c.focus));
-        }
+        let mut button = painted(
+            row()
+                .id(id)
+                .h(dip(tokens.metrics.button_height))
+                .flex_shrink_0()
+                .gap(dip(tokens.metrics.gap_sm))
+                .px(dip(tokens.metrics.gap_md))
+                .rounded(dip(tokens.metrics.control_radius)),
+            data,
+            &tokens,
+        );
         if let Some(asset) = glyph {
             button = button.child(icon(asset, data.text, 16.));
         }
@@ -1185,8 +1241,8 @@ impl PackWindow {
             }
             button = button
                 .cursor_pointer()
-                .hover(move |e| e.bg(gpui_rgb(hover.fill)))
-                .active(move |e| e.bg(gpui_rgb(active.fill)))
+                .hover(move |e| e.bg(gpui_rgb(hover.fill.over(c.paper))))
+                .active(move |e| e.bg(gpui_rgb(active.fill.over(c.paper))))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.act(action, w, cx);
                     cx.stop_propagation();
@@ -1510,61 +1566,81 @@ impl PackWindow {
                 let (name, suffix) = suffix_parts.map_or((n.name.as_str(), None), |(stem, ext)| {
                     (stem, Some(format!(".{ext}")))
                 });
+                let rest = t.tokens.paint(
+                    Control::Row,
+                    Interaction {
+                        selected,
+                        ..Default::default()
+                    },
+                );
+                let hover = t.tokens.paint(
+                    Control::Row,
+                    Interaction {
+                        hovered: true,
+                        ..Default::default()
+                    },
+                );
                 Some(
-                    row()
-                        .id(("file", id))
-                        .h(px(32.))
-                        .w_full()
-                        .rounded(px(4.))
-                        .when(selected, |d| d.bg(gpui_rgb(c.selected)))
-                        .when(!selected, |d| d.hover(move |d| d.bg(gpui_rgb(c.hover))))
-                        .child(
-                            row()
-                                .flex_1()
-                                .gap(px(8.))
-                                .px(px(6.))
-                                .child(file_symbol(n))
-                                .child(
-                                    row()
-                                        .min_w_0()
-                                        .child(div().min_w_0().truncate().child(name.to_owned()))
-                                        .when_some(suffix, |d, s| {
-                                            d.child(div().flex_shrink_0().child(s))
-                                        }),
+                    painted(
+                        row()
+                            .id(("file", id))
+                            .h(dip(t.tokens.metrics.row_height))
+                            .w_full()
+                            .rounded(dip(t.tokens.metrics.control_radius)),
+                        rest,
+                        &t.tokens,
+                    )
+                    .when(!selected, |d| {
+                        d.hover(move |d| d.bg(gpui_rgb(hover.fill.over(c.paper))))
+                    })
+                    .child(
+                        row()
+                            .flex_1()
+                            .gap(px(8.))
+                            .px(px(6.))
+                            .child(file_symbol(n))
+                            .child(
+                                row()
+                                    .min_w_0()
+                                    .child(div().min_w_0().truncate().child(name.to_owned()))
+                                    .when_some(suffix, |d, s| {
+                                        d.child(div().flex_shrink_0().child(s))
+                                    }),
+                            )
+                            .when_some(sub, |d, s| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(gpui_rgb(c.muted))
+                                        .child(format!("· {s}")),
                                 )
-                                .when_some(sub, |d, s| {
-                                    d.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(gpui_rgb(c.muted))
-                                            .child(format!("· {s}")),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .w(px(137.))
-                                .flex_shrink_0()
-                                .pl(px(6.))
-                                .truncate()
-                                .text_color(gpui_rgb(c.muted))
-                                .child(file_type(n)),
-                        )
-                        .child(
-                            div()
-                                .w(px(88.))
-                                .flex_shrink_0()
-                                .pr(px(10.))
-                                .text_right()
-                                .text_color(gpui_rgb(c.muted))
-                                .child(if n.is_dir {
-                                    "—".into()
-                                } else {
-                                    format_size(n.size)
-                                }),
-                        )
-                        .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(137.))
+                            .flex_shrink_0()
+                            .pl(px(6.))
+                            .truncate()
+                            .text_color(gpui_rgb(c.muted))
+                            .child(file_type(n)),
+                    )
+                    .child(
+                        div()
+                            .w(px(88.))
+                            .flex_shrink_0()
+                            .pr(px(10.))
+                            .text_right()
+                            .text_color(gpui_rgb(c.muted))
+                            .child(if n.is_dir {
+                                "—".into()
+                            } else {
+                                format_size(n.size)
+                            }),
+                    )
+                    .on_click(cx.listener(
+                        move |this, event: &ClickEvent, w, cx| {
                             this.selected = Some(index);
                             this.list_focus.focus(w, cx);
                             if event.click_count() > 1 {
@@ -1572,7 +1648,8 @@ impl PackWindow {
                             } else {
                                 cx.notify();
                             }
-                        })),
+                        },
+                    )),
                 )
             })
             .collect()
@@ -1788,7 +1865,7 @@ impl PackWindow {
                                 cx,
                             )),
                     )
-                    .when_some(ratio, |d, p| d.child(t.progress(p))),
+                    .when_some(ratio, |d, p| d.child(DesignProgress::new(Some(p)))),
             );
         }
         self.notice.as_ref().map(|notice| {
@@ -1913,6 +1990,18 @@ impl PackWindow {
                         Cmd::ShowFormats,
                         false,
                         2,
+                    ))
+                    .child(item(
+                        "archive-menu",
+                        if self.open_menu_enabled == Some(true) {
+                            "Убрать «Открыть в Pack»"
+                        } else {
+                            "Добавить «Открыть в Pack»"
+                        },
+                        None,
+                        Cmd::ArchiveMenu,
+                        self.open_menu_enabled.is_none() || self.job.is_some(),
+                        3,
                     ));
             }
             Menu::Format => {}
@@ -2122,14 +2211,20 @@ impl PackWindow {
 
 impl Render for PackWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme(w);
+        let t = self.theme(w, cx);
         if cx
             .try_global::<NativeTheme>()
-            .is_none_or(|current| current.scheme != t.scheme)
+            .is_none_or(|current| current.scheme != t.scheme || current.profile != t.profile)
         {
             cx.set_global(t);
         }
-        t.window_surface()
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_color(gpui_rgb(t.tokens.colors.ink))
+            .font_family(t.tokens.typography.family)
+            .text_size(dip(t.tokens.typography.body_size))
             .relative()
             .track_focus(&self.window_focus)
             .bg(gpui_rgb(t.tokens.colors.canvas))
