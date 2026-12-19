@@ -13,16 +13,16 @@ use native_contracts::{Action, read_frame};
 use native_pack::{ExtractStage, Format, Progress, create, extract_beside_observed, inspect};
 use native_ui::{
     ButtonKind as Button, ColorScheme, Control, Interaction, Material, Profile, Rgb, ThemeMode,
-    gpui_kit::{NativeTheme, Progress as DesignProgress, dip, gpui_rgb, gpui_rgba, init, painted},
+    gpui_kit::{
+        InputEvent, InputState, NativeTheme, Progress as DesignProgress, dip, gpui_rgb, gpui_rgba,
+        init, painted,
+    },
 };
 
 #[path = "archive_view.rs"]
 mod archive_view;
-#[path = "text_input.rs"]
-mod text_input;
 
 use archive_view::{ArchiveView, Id, ROOT, Sort};
-use text_input::{InputEvent, InputState};
 
 macro_rules! glyph {
     ($name:literal) => {
@@ -69,12 +69,11 @@ pub fn run() {
         path => path.map(PathBuf::from),
     };
     gpui_platform::application().run(move |cx| {
-        // SDK owns the profile and painter; Pack keeps its own archive layout and text editing.
+        // SDK owns the profile, painter and text input; Pack keeps its archive layout.
         init(
             design_profile(native_contracts::core::preferences("native.pack").theme),
             cx,
         );
-        text_input::bind_keys(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
