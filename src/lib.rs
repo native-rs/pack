@@ -1,5 +1,6 @@
 //! Archive operations shared by the Pack window and the command-line interface.
 mod containers;
+mod flush_pair;
 #[cfg(feature = "experimental-7z-parallel")]
 mod seven_write;
 mod tar_io;
@@ -313,7 +314,33 @@ fn unpack_observed(
     stage(ExtractStage::Destination(destination.clone()));
     let mut current = Progress::default();
     let mut buffer = vec![0; 128 * 1024];
+    // Only ZIPs consisting of many small files use an extra worker. No threads
+    // or extra buffers for large files, other formats, or small archives.
+    let pair_eligible = fmt == Format::Zip
+        && paths.iter().filter(|(_, dir, _)| !*dir).take(64).count() == 64
+        && paths
+            .iter()
+            .all(|(_, dir, size)| *dir || *size <= 64 * 1024);
+    let mut pair = if pair_eligible {
+        flush_pair::Pair::new(flush_pair::data_sync).ok()
+    } else {
+        None
+    };
+    let publish = |member: flush_pair::Staged,
+                   current: &mut Progress,
+                   progress: &mut dyn FnMut(Progress)|
+     -> io::Result<()> {
+        check_cancelled(&cancelled)?;
+        member
+            .temporary
+            .persist_noclobber(member.target)
+            .map_err(|error| error.error)?;
+        current.files += 1;
+        progress(*current);
+        Ok(())
+    };
     let mut paths = paths.into_iter();
+
     let mut write_entry = |item: &mut dyn Read, entry: Option<Entry>| -> io::Result<()> {
         check_cancelled(&cancelled)?;
         let (relative, dir, size) = paths.next().ok_or_else(|| invalid("Архив изменился"))?;
@@ -326,6 +353,10 @@ fn unpack_observed(
         }
         let target = destination.join(relative);
         if dir {
+            if let Some(pair) = &mut pair {
+                pair.finish(|item| publish(item, &mut current, &mut progress))?;
+                check_cancelled(&cancelled)?;
+            }
             return fs::create_dir_all(&target);
         }
         let parent = target.parent().unwrap_or(&destination);
@@ -345,29 +376,41 @@ fn unpack_observed(
         if current.bytes - initial_bytes != size {
             return Err(invalid("Размер извлечённого файла не совпадает с архивом"));
         }
-        temporary.as_file().sync_data()?;
-        check_cancelled(&cancelled)?;
-        temporary
-            .persist_noclobber(target)
-            .map_err(|error| error.error)?;
-        current.files += 1;
-        progress(current);
-        Ok(())
-    };
-    if let Some(mut zip) = zip.take() {
-        for i in 0..zip.len() {
-            let mut item = zip.by_index(i).map_err(zip_error)?;
-            write_entry(&mut item, None)?;
+        let member = flush_pair::Staged { temporary, target };
+        if let Some(pair) = &mut pair {
+            pair.push(member, |item| publish(item, &mut current, &mut progress))
+        } else {
+            flush_pair::data_sync(&member)?;
+            publish(member, &mut current, &mut progress)
         }
-    } else if matches!(fmt, Format::Rar | Format::Seven) {
-        input.rewind()?;
-        containers::decode(&mut input, fmt, &cancelled, &mut write_entry)?;
-    } else {
-        input.rewind()?;
-        tar_io::walk(&mut input, fmt == Format::TarGz, &cancelled, |e, reader| {
-            write_entry(reader, Some(e))
-        })?;
+    };
+    let decoded: io::Result<()> = (|| {
+        if let Some(mut zip) = zip.take() {
+            for i in 0..zip.len() {
+                let mut item = zip.by_index(i).map_err(zip_error)?;
+                write_entry(&mut item, None)?;
+            }
+        } else if matches!(fmt, Format::Rar | Format::Seven) {
+            input.rewind()?;
+            containers::decode(&mut input, fmt, &cancelled, &mut write_entry)?;
+        } else {
+            input.rewind()?;
+            tar_io::walk(&mut input, fmt == Format::TarGz, &cancelled, |e, reader| {
+                write_entry(reader, Some(e))
+            })?;
+        }
+        Ok(())
+    })();
+    // If decoding the next member fails, first finish an earlier valid member,
+    // just as serial extraction would. Cancellation always drops unpublished work.
+    let cancel_requested = decoded
+        .as_ref()
+        .is_err_and(|e| e.kind() == ErrorKind::Interrupted)
+        && cancelled();
+    if !cancel_requested && let Some(pair) = &mut pair {
+        pair.finish(|item| publish(item, &mut current, &mut progress))?;
     }
+    decoded?;
     if paths.len() != 0 {
         return Err(invalid("Архив изменился"));
     }
