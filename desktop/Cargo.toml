@@ -1,6 +1,6 @@
 [package]
 name = "pack-desktop"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -12,6 +12,7 @@ gpui_platform = "=0.3.0"
 unicode-segmentation = "1"
 native-contracts = { path = "../vendor/native-sdk/crates/native-contracts" }
 native-pack = { path = ".." }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
 native-ui = { git = "https://github.com/native-rs/sdk", rev = "464e45acd02f2d439414db23b2709c9f49af5260", features = ["gpui"] }
 
 [build-dependencies]

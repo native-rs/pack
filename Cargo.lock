@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "native-pack"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "flate2",
  "native-fs",
@@ -3318,7 +3318,7 @@ dependencies = [
 
 [[package]]
 name = "pack-desktop"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-channel",
  "embed-resource",
@@ -3328,6 +3328,7 @@ dependencies = [
  "native-pack",
  "native-ui",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
