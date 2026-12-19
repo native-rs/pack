@@ -1,0 +1,52 @@
+name: Pack Explorer actual SDK installer gate
+on:
+  push:
+    branches: ['qa/archive-open-menu-package-20261219']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: native-rs/sdk
+          ref: ce83cf32bd270f14505bee9d480e92d883aa3488
+          path: checked-sdk
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: Pack-independent-Windows-binary
+          path: replay-binaries
+          github-token: ${{ github.token }}
+          run-id: 50464460705
+      - name: Seal the verified EXE and exercise the real package install/uninstall
+        shell: pwsh
+        run: |
+          $bin=Get-ChildItem replay-binaries -Filter pack-desktop.exe -Recurse
+          if(@($bin).Count -ne 1 -or (Get-FileHash -LiteralPath $bin.FullName).Hash -cne '8009AA80DBE34C5DEAF67D7E4C25F992C7253C958D8722B4A14C3A755A6FDE96'){throw 'Replay binary mismatch'}
+          cargo +1.100.1 build --manifest-path checked-sdk/Cargo.toml --locked -p native-setup --release --bin native-setup
+          if($LASTEXITCODE){throw 'SDK installer build failed'}
+          $payload=(New-Item -ItemType Directory payload).FullName
+          Copy-Item -LiteralPath $bin.FullName -Destination "$payload/Pack.exe"
+          Copy-Item installer/gpui-apache.txt,media/FLUENT-LICENSE.txt -Destination $payload
+          $m=Get-Content setup.json -Raw | ConvertFrom-Json
+          $m.version='0.3.3'
+          $manifest="$env:RUNNER_TEMP/pack-qa-manifest.json"
+          $m | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifest -Encoding utf8NoBOM
+          $setup="$env:RUNNER_TEMP/Pack-QA-no-publish.exe"
+          & ./checked-sdk/target/release/native-setup.exe pack --manifest $manifest --payload $payload --out $setup --level 4
+          if($LASTEXITCODE){throw 'Packing failed'}
+          $out="$pwd/previews/explorer"
+          ./scripts/test-windows-open-menu-package.ps1 -Setup $setup -Output $out
+          @{Setup=(Get-FileHash -LiteralPath $setup).Hash;sdk='ce83cf32bd270f14505bee9d480e92d883aa3488'} | ConvertTo-Json | Set-Content -LiteralPath "$out/package.json"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: Pack-independent-SDK-package-evidence
+          path: previews/
