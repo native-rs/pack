@@ -1,0 +1,40 @@
+name: Pack without native Shell (disposable Windows)
+on:
+  push:
+    branches: ['qa/archive-open-menu-20261219']
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo +1.100.1 build --locked --release -p pack-desktop --bins --example bridge_client
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Pack-independent-Windows-binary
+          path: |
+            target/release/pack-desktop.exe
+            target/release/examples/bridge_client.exe
+          if-no-files-found: error
+      - name: Opt-in, choose the actual Explorer archive verb, undo and unregister
+        id: menu
+        shell: pwsh
+        run: ./scripts/test-windows-open-menu.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews/explorer"
+      - name: Open a real ZIP and exercise the typed Bridge consumer
+        if: success() || steps.menu.outcome == 'failure'
+        shell: powershell
+        run: ./scripts/preview-window.ps1 -Executable "$pwd/target/release/pack-desktop.exe" -Output "$pwd/previews/request" -BridgeClient "$pwd/target/release/examples/bridge_client.exe"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: Pack-independent-Windows-QA
+          path: previews/
+          if-no-files-found: warn
