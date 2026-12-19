@@ -16,6 +16,11 @@ use native_ui::{
     gpui_kit::{NativeTheme, gpui_rgb, gpui_rgba},
 };
 
+#[path = "open_menu.rs"]
+mod open_menu;
+#[path = "registration.rs"]
+mod registration;
+
 #[path = "archive_view.rs"]
 mod archive_view;
 #[path = "text_input.rs"]
@@ -48,6 +53,18 @@ pub fn run() {
         Some(arg) if arg == "--native-register" => {
             std::process::exit(i32::from(
                 native_contracts::runtime::register_self("native.pack").is_err(),
+            ));
+        }
+        Some(arg) if arg == "--windows-open-menu-on" || arg == "--windows-open-menu-off" => {
+            std::process::exit(i32::from(
+                open_menu::set_enabled(arg == "--windows-open-menu-on").is_err(),
+            ));
+        }
+        Some(arg) if arg == "--native-unregister" => {
+            std::process::exit(i32::from(
+                open_menu::set_enabled(false)
+                    .and_then(|()| registration::unregister_self())
+                    .is_err(),
             ));
         }
         Some(arg) if arg == "--native-request" => {
@@ -191,6 +208,7 @@ enum Cmd {
     ResultFolder,
     CloseArchive,
     ShowFormats,
+    ArchiveMenu,
     Dismiss,
     ConfirmClose,
     FormatMenu,
@@ -219,6 +237,7 @@ struct PackWindow {
     _name_subscription: Subscription,
     job: Option<Job>,
     notice: Option<Notice>,
+    open_menu_enabled: Option<bool>,
     draft: Option<Draft>,
     picking: bool,
     close_after_cancel: bool,
@@ -277,6 +296,7 @@ impl PackWindow {
             _name_subscription: name_subscription,
             job: None,
             notice: None,
+            open_menu_enabled: None,
             draft: None,
             picking: false,
             close_after_cancel: false,
@@ -775,7 +795,12 @@ impl PackWindow {
         match action {
             Cmd::Open => self.choose_archive(w, cx),
             Cmd::New if !self.busy() => self.menu = (menu != Some(Menu::New)).then_some(Menu::New),
-            Cmd::More => self.menu = (menu != Some(Menu::More)).then_some(Menu::More),
+            Cmd::More => {
+                self.menu = (menu != Some(Menu::More)).then_some(Menu::More);
+                if self.menu.is_some() {
+                    self.open_menu_enabled = open_menu::enabled().ok();
+                }
+            }
             Cmd::Sources(folders) => self.choose_sources(folders, w, cx),
             Cmd::Save => self.choose_destination(w, cx),
             Cmd::Extract => self.extract_archive(w, cx),
@@ -800,6 +825,16 @@ impl PackWindow {
             Cmd::ShowFormats => {
                 self.modal = Some(Modal::Formats);
                 self.dismiss_focus.focus(w, cx);
+            }
+            Cmd::ArchiveMenu if self.job.is_none() => {
+                if let Some(previous) = self.open_menu_enabled {
+                    match open_menu::set_enabled(!previous) {
+                        Ok(()) if previous => self.message(Tone::Success, "Пункт отключён", "Обычное открытие архивов не изменилось.".into(), None),
+                        Ok(()) => self.message(Tone::Success, "Пункт добавлен", "В Проводнике: ПКМ по архиву → «Показать дополнительные параметры» → «Открыть в Pack».".into(), None),
+                        Err(err) => self.message(Tone::Error, "Не удалось изменить меню", err.to_string(), None),
+                    }
+                    self.open_menu_enabled = open_menu::enabled().ok();
+                }
             }
             Cmd::Dismiss => {
                 self.modal = None;
@@ -876,7 +911,7 @@ impl PackWindow {
         if let Some(menu) = self.menu {
             let count = match menu {
                 Menu::New => 2,
-                Menu::More => 3,
+                Menu::More => 4,
                 Menu::Format => FORMATS.len(),
             };
             if matches!(k, "down" | "up") {
@@ -895,10 +930,19 @@ impl PackWindow {
             {
                 let cmd = match menu {
                     Menu::New => Cmd::Sources(i == 1),
-                    Menu::More => [Cmd::CopyPath, Cmd::CloseArchive, Cmd::ShowFormats][i],
+                    Menu::More => [
+                        Cmd::CopyPath,
+                        Cmd::CloseArchive,
+                        Cmd::ShowFormats,
+                        Cmd::ArchiveMenu,
+                    ][i],
                     Menu::Format => Cmd::Format(i),
                 };
-                if menu != Menu::More || i == 2 || self.document.is_some() && self.job.is_none() {
+                if menu != Menu::More
+                    || i == 2
+                    || (i == 3 && self.open_menu_enabled.is_some() && self.job.is_none())
+                    || (i < 2 && self.document.is_some() && self.job.is_none())
+                {
                     self.act(cmd, w, cx);
                 }
                 cx.stop_propagation();
@@ -1913,6 +1957,17 @@ impl PackWindow {
                         Cmd::ShowFormats,
                         false,
                         2,
+                    ))
+                    .child(item(
+                        "archive-menu",
+                        if self.open_menu_enabled == Some(true) {
+                            "Убрать «Открыть в Pack»"
+                        } else {
+                            "Добавить «Открыть в Pack»"
+                        },
+                        None,
+                        self.open_menu_enabled.is_none() || self.job.is_some(),
+                        3,
                     ));
             }
             Menu::Format => {}

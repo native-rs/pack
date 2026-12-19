@@ -12,6 +12,7 @@ gpui_platform = "=0.3.0"
 unicode-segmentation = "1"
 native-contracts = { path = "../vendor/native-sdk/crates/native-contracts" }
 native-pack = { path = ".." }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
 native-ui = { path = "../vendor/native-sdk/crates/native-ui", features = ["gpui"] }
 
 [build-dependencies]
