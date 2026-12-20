@@ -1,0 +1,23 @@
+name: Installed ordinary Hub upgrades Pack 0.3.4 to released Pack 0.3.5
+on:
+  push:
+    branches: [qa/pack-035-live-hub-r2]
+permissions: { contents: read }
+jobs:
+  public-feed-upgrade:
+    runs-on: windows-2025
+    if: github.repository == 'native-rs/pack' && github.ref == 'refs/heads/qa/pack-035-live-hub-r2'
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { persist-credentials: false }
+      - name: Independently hash public release files, then use ordinary Hub 0.6.12 F5 and card only
+        shell: pwsh
+        run: ./scripts/test-035-live-hub.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pack-035-ordinary-hub-public-feed
+          path: hub-gui-evidence/
+          retention-days: 7
+          if-no-files-found: warn
