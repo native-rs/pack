@@ -1,0 +1,24 @@
+name: Pack 0.3.5 RC receipt, no publish
+on:
+  push:
+    branches: [qa/pack-035-promotion-receipt]
+permissions: {contents: read, actions: read}
+jobs:
+  receipt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Materialize reviewed Windows bytes and verify receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/test-035-receipt.py
+          python distribution/pack/verify.py rc-receipt/v0.3.5.json "$RUNNER_TEMP/second-independent-read"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pack-035-promotion-receipt
+          path: rc-receipt
+          if-no-files-found: error
