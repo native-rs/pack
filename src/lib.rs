@@ -4,7 +4,9 @@ mod containers;
 mod seven_write;
 mod tar_io;
 mod zip_input;
+mod zip_output;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, encoder_options::Lzma2Options};
+use zip_output::ZipOutput;
 mod parallel;
 use std::io::Seek;
 
@@ -459,12 +461,14 @@ pub fn create(
     let mut current = Progress::default();
     {
         enum Output<'a> {
-            Zip(Box<ZipWriter<&'a mut File>>),
+            Zip(Box<ZipWriter<ZipOutput<&'a mut File>>>),
             Tar(tar_io::Writer<'a>),
             Seven(Box<ArchiveWriter<&'a mut File>>),
         }
         let mut writer = match Format::from_path(destination).unwrap_or(Format::Zip) {
-            Format::Zip => Output::Zip(Box::new(ZipWriter::new(temporary.as_file_mut()))),
+            Format::Zip => Output::Zip(Box::new(ZipWriter::new(ZipOutput::new(
+                temporary.as_file_mut(),
+            )?))),
             Format::Rar => return Err(invalid("RAR доступен только для чтения")),
             Format::Seven => {
                 let mut seven =
@@ -610,7 +614,8 @@ pub fn create(
 
         match writer {
             Output::Zip(zip) => {
-                zip.finish().map_err(zip_error)?;
+                // A buffered write error must abort before sync and publication.
+                zip.finish().map_err(zip_error)?.flush()?;
             }
             Output::Seven(seven) => {
                 seven.finish()?;

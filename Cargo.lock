@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "native-pack"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "flate2",
  "native-fs",
@@ -3320,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "pack-desktop"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-channel",
  "embed-resource",
