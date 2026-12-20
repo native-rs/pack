@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "tag": "v0.3.5",
+  "version": "0.3.5",
+  "release_commit": "e61f4d314d00a626b922babf0586efae473ed8d2",
+  "release_tree": "247b3bf2d69378b0bdad8099627f1b3a2de44452",
+  "expected_previous_latest": "v0.3.4",
+  "expected_previous_commit": "5fb2a0b391af439eee4f8070084f3c47b713beb4",
+  "payload_sha256": "6f667684cf4f15f81e6006a60a84914ede0cbdee29c905266e0e578a668094c0",
+  "source": {
+    "repository": "native-rs/pack",
+    "run": 50634232988,
+    "workflow": ".github/workflows/pack-035-qa.yml",
+    "commit": "b162864136b4c315e53e32a188a4b1a0a072489b",
+    "steps": [
+      "Build exact desktop and standard installer, without publishing",
+      "Upgrade exact public 0.3.4 including locked-uninstaller rollback and normal packaged UI",
+      "Recheck installed context-menu ownership on identical candidate bytes"
+    ],
+    "qa_only_paths": [
+      ".github/workflows/pack-035-qa.yml",
+      "scripts/test-035-upgrade.ps1",
+      "scripts/test-035-menu.ps1",
+      "scripts/test-035-hub.ps1"
+    ],
+    "records": {
+      "upgrade": "pack-035-upgrade/upgrade.json",
+      "menu": "pack-035-menu/pack-explorer.json",
+      "ui": "pack-035-upgrade/candidate/redesign-smoke.json",
+      "bridge": "pack-035-upgrade/bridge/sample.json"
+    },
+    "proof": {
+      "id": 17369731879,
+      "size": 240634,
+      "name": "Pack-0.3.5-upgrade-and-ownership",
+      "sha256": "ebe135c8df250c929ab6499277dd54677d2c00a34f4c4ccd0116ba826df14590"
+    },
+    "package": {
+      "id": 17369408237,
+      "size": 7140518,
+      "name": "Pack-0.3.5-verified-not-published",
+      "sha256": "509aa7a8123bb210deab88b546b12fe28768e2299e3f1915076a776e8cee65a4"
+    }
+  },
+  "runtime_sdk": "0ba94c5078e3131b650c033aa9d762d8e1e13471",
+  "installer_sdk": "0ba94c5078e3131b650c033aa9d762d8e1e13471",
+  "design": "2ad196d9a4d106831f4df29f02643071a7b9f803",
+  "assets": {
+    "Pack-Preview-Setup-0.3.5-x64.exe": {
+      "bytes": 8008014,
+      "sha256": "184ad5cb9bb752a135736653dab2b03c06908777b14e4a199fe79e7c27aa8268"
+    },
+    "Pack-Preview-Setup-0.3.5-x64.exe.sha256": {
+      "bytes": 100,
+      "sha256": "2ae711f59eb9b856b749f9a4c2a446d3de7a8f8484755001de3558ce4ddb4e1a"
+    }
+  }
+}
