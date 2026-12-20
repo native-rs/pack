@@ -12,7 +12,6 @@ experimental-7z-parallel = []
 [workspace]
 members = ["desktop"]
 default-members = ["."]
-exclude = ["vendor/native-sdk"]
 resolver = "3"
 
 [dependencies]
@@ -25,4 +24,4 @@ tempfile = "3"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-native-fs = { path = "vendor/native-sdk/crates/native-fs" }
+native-fs = { git = "https://github.com/native-rs/sdk", rev = "0ba94c5078e3131b650c033aa9d762d8e1e13471" }

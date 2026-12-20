@@ -11,7 +11,7 @@ cargo run --locked -- create "archive.zip" "Документы"
 cargo run --locked -- extract "archive.zip" "Распаковано"
 ```
 
-Окно использует `native-ui` из закреплённого [SDK](../vendor/native-sdk/SOURCE). Сборка Windows проверяет навигацию, поиск, извлечение ZIP, светлую и тёмную темы и типизированный запрос от Path. Pack не требует Path или Hub для запуска. Снимки и результаты в `pack-window-checks`.
+Окно использует `native-ui` из [SDK](https://github.com/native-rs/sdk), ревизия закреплена в `desktop/Cargo.toml`. Сборка Windows проверяет навигацию, поиск, извлечение ZIP, светлую и тёмную темы и типизированный запрос от Path. Pack не требует Path или Hub для запуска. Снимки и результаты в `pack-window-checks`.
 
 ## Установщик
 

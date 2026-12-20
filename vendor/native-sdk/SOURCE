@@ -1,4 +1,0 @@
-repository=https://github.com/native-rs/sdk
-revision=a40bec70969be7c69ba4c798f6f7370ee247c2fd
-paths=crates/native-ui,crates/native-fs,crates/native-contracts
-native_contracts_revision=cc3c3885481b104ccaa301f5e8d2bdaca7457e2c
