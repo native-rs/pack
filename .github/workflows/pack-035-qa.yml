@@ -1,0 +1,123 @@
+name: Pack 0.3.5 release candidate (no publication)
+on:
+  push:
+    branches: ['qa/pack-035-release-candidate-r2']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: native-rs/sdk
+          ref: 0ba94c5078e3131b650c033aa9d762d8e1e13471
+          path: checked-sdk
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: native-rs/design
+          ref: 2ad196d9a4d106831f4df29f02643071a7b9f803
+          path: checked-design
+          persist-credentials: false
+      - name: Exact source and SDK revisions
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD^1) -cne 'e61f4d314d00a626b922babf0586efae473ed8d2') {throw 'Wrong RC parent'}
+          if ((git rev-parse 'HEAD^1^{tree}') -cne '247b3bf2d69378b0bdad8099627f1b3a2de44452') {throw 'Wrong RC tree'}
+          if ((git -C checked-sdk rev-parse HEAD) -cne '0ba94c5078e3131b650c033aa9d762d8e1e13471') {throw 'Wrong installer SDK'}
+      - name: Validate UI Cargo pin and both Design token blobs
+        shell: pwsh
+        run: |
+          $pin='0ba94c5078e3131b650c033aa9d762d8e1e13471'
+          $metadata=cargo +1.100.1 metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          if($LASTEXITCODE){throw 'Cargo metadata failed.'}
+          $ui=@($metadata.packages | Where-Object name -CEQ 'pack-desktop' | ForEach-Object dependencies | Where-Object name -CEQ 'native-ui')
+          $lock=Get-Content Cargo.lock -Raw
+          if($ui.Count -ne 1 -or $ui[0].source -cne "git+https://github.com/native-rs/sdk?rev=$pin" -or !$lock.Contains("#$pin")){throw 'Wrong Pack Design dependency.'}
+          foreach($n in 'native-ui.v2.json','desktop.v1.json'){
+            $sdk=git -C checked-sdk rev-parse "${pin}:crates/native-ui/tokens/$n"
+            if($LASTEXITCODE){throw "SDK pin not in setup checkout history for $n"}
+            $design=git -C checked-design rev-parse "HEAD:tokens/$n"
+            if($LASTEXITCODE -or $design -cne $sdk){throw "Token differs: $n"}
+          }
+      - name: Build exact desktop and standard installer, without publishing
+        shell: pwsh
+        run: |
+          cargo +1.100.1 build --locked --release -p pack-desktop --bins --example bridge_client
+          if($LASTEXITCODE){throw 'Pack build failed'}
+          cargo +1.100.1 build --manifest-path checked-sdk/Cargo.toml --locked -p native-setup --release --bin native-setup
+          if($LASTEXITCODE){throw 'SDK installer build failed'}
+          $payload=(New-Item -ItemType Directory payload).FullName
+          Copy-Item -LiteralPath ./target/release/pack-desktop.exe -Destination "$payload/Pack.exe"
+          Copy-Item installer/gpui-apache.txt,media/FLUENT-LICENSE.txt -Destination $payload
+          $m=Get-Content setup.json -Raw | ConvertFrom-Json
+          $metadata=cargo +1.100.1 metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          if($LASTEXITCODE){throw 'Cargo metadata failed'}
+          $v=$metadata.packages
+          $pkg=@($v | Where-Object name -CEQ 'pack-desktop')
+          if($pkg.Count -ne 1 -or $pkg[0].version -cne '0.3.5' -or $m.version -cne '0.3.5'){throw 'Cargo and installer version disagree.'}
+          $manifest="$env:RUNNER_TEMP/Pack-design-manifest.json"
+          $m | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifest -Encoding utf8NoBOM
+          $dist=(New-Item -ItemType Directory dist).FullName
+          $setup="$dist/Pack-Preview-Setup-0.3.5-x64.exe"
+          $argsList=@('pack','--manifest',('"{0}"' -f $manifest),'--payload',('"{0}"' -f $payload),'--out',('"{0}"' -f $setup),'--level','4')
+          $packer=Start-Process -FilePath "$pwd/checked-sdk/target/release/native-setup.exe" -ArgumentList $argsList -Wait -PassThru -RedirectStandardError "$env:RUNNER_TEMP/packing-error.txt"
+          if($packer.ExitCode -ne 0 -or !(Test-Path -LiteralPath $setup)){
+            Get-Content -LiteralPath "$env:RUNNER_TEMP/packing-error.txt"
+            throw "Packing failed ($($packer.ExitCode))"
+          }
+          $assetHash=(Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
+          "$assetHash  Pack-Preview-Setup-0.3.5-x64.exe" | Set-Content -LiteralPath "$setup.sha256" -Encoding ascii
+          "PACK_DESIGN_SETUP=$setup" | Add-Content $env:GITHUB_ENV
+          "PACK_DESIGN_EXE_SHA=$((Get-FileHash "$payload/Pack.exe").Hash)" | Add-Content $env:GITHUB_ENV
+      - name: Upgrade exact public 0.3.4 including locked-uninstaller rollback and normal packaged UI
+        shell: pwsh
+        run: ./scripts/test-035-upgrade.ps1 -Candidate $env:PACK_DESIGN_SETUP -ExpectedPayloadSha $env:PACK_DESIGN_EXE_SHA -BridgeClient "$pwd/target/release/examples/bridge_client.exe"
+      - name: Recheck installed context-menu ownership on identical candidate bytes
+        shell: pwsh
+        run: ./scripts/test-035-menu.ps1 -Setup $env:PACK_DESIGN_SETUP -ExpectedPayloadSha $env:PACK_DESIGN_EXE_SHA -Output "$pwd/previews/pack-035-menu"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Pack-0.3.5-verified-not-published
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: Pack-0.3.5-upgrade-and-ownership
+          path: previews/
+
+  hub:
+    needs: compare
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: native-rs/hub
+          ref: 9ac4dbedaa47999aed4353c8c42ba763c0b096a1
+          path: checked-hub
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: Pack-0.3.5-verified-not-published
+          path: pack-035-candidate
+      - name: Hub 0.6.12 production resolver, real installations and public feed; candidate metadata synthetic
+        shell: pwsh
+        run: ./scripts/test-035-hub.ps1 -Package "$pwd/pack-035-candidate/Pack-Preview-Setup-0.3.5-x64.exe"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: Pack-0.3.5-hub-resolver
+          path: pack-035-hub/
+          if-no-files-found: warn
