@@ -178,10 +178,9 @@ function Add-ZipEntry($Zip,[string]$Path,[string]$Text) {
     $stream = $entry.Open()
     try { $stream.Write($bytes,0,$bytes.Length) } finally { $stream.Dispose() }
 }
-function Open-Damaged([string]$Path) {
-    Send-Key 0x4F 0x11 # Ctrl+O
+function Fill-OwnedFileDialog([string]$Path) {
     $picker = [IntPtr]::Zero
-    Wait-Until 'owned Windows Open dialog' {
+    Wait-Until 'owned Windows file dialog' {
         $f = [PackSmoke]::GetForegroundWindow()
         [uint32]$owner = 0
         [void][PackSmoke]::GetWindowThreadProcessId($f,[ref]$owner)
@@ -234,6 +233,27 @@ try {
         $dest = Join-Path $fixture.FullName 'Документы (2)'
         Start-Pack $t ''
         $null = Save-Capture "$t-standalone"
+        # Create from the visible standalone window. Let the system file pickers
+        # and Pack's name/format confirmation run just as for a user.
+        $source = Join-Path $fixture.FullName 'source.txt'
+        $created = Join-Path $fixture.FullName 'new-from-window.zip'
+        $payload = "header backpatch sample $t"
+        [IO.File]::WriteAllText($source,$payload)
+        Send-Key 0x4E 0x11 # Ctrl+N, select source file
+        Fill-OwnedFileDialog $source
+        Send-Key 0x0D # confirm default ZIP format in Pack
+        Fill-OwnedFileDialog $created
+        Wait-Until 'new ZIP published' { Test-Path -LiteralPath $created -PathType Leaf } 15
+        $readerFile = [IO.File]::OpenRead($created)
+        try {
+            $readerZip = New-Object IO.Compression.ZipArchive($readerFile,[IO.Compression.ZipArchiveMode]::Read)
+            try {
+                if ($readerZip.Entries.Count -ne 1 -or $readerZip.Entries[0].FullName -cne 'source.txt') { throw 'Incorrect created ZIP entries' }
+                $reader = New-Object IO.StreamReader($readerZip.Entries[0].Open())
+                try { if ($reader.ReadToEnd() -cne $payload) { throw 'Created ZIP payload mismatch' } } finally { $reader.Dispose() }
+            } finally { $readerZip.Dispose() }
+        } finally { $readerFile.Dispose() }
+        $null = Save-Capture "$t-created"
         Stop-Pack
         Start-Pack $t $zipPath
         $view = Save-Capture "$t-archive"
@@ -265,7 +285,8 @@ try {
         $null = Save-Capture "$t-back"
         if ((Row-Ink "$t-back" $rowY $view.Dpi) -lt 20) { throw 'Back did not restore root rows' }
         if (!$SkipBrokenArchiveDialog) {
-            Open-Damaged $broken
+            Send-Key 0x4F 0x11 # Ctrl+O
+            Fill-OwnedFileDialog $broken
             $null = Save-Capture "$t-invalid-open"
         }
         # If invalid open lost the original archive, the following assertion must fail.
@@ -284,7 +305,7 @@ try {
         $results += [pscustomobject]@{
             Theme=$t; Dpi=$view.Dpi; Width=$view.Width; Height=$view.Height
             Filtered=$true; FolderAndBack=$true; InvalidOpenTest=(-not $SkipBrokenArchiveDialog)
-            VerifiedFiles=$fixtureFiles.Count; NoClobber=$true
+            VerifiedFiles=$fixtureFiles.Count; NoClobber=$true; CreatedThroughWindow=$true
         }
         Stop-Pack
     }

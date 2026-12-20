@@ -11,7 +11,7 @@ type Job = (PathBuf, String, u64);
 
 use sevenz_rust2::{PreparedBlock, SourceReader, prepare_block};
 pub(super) enum Destination<'a, 'b> {
-    Zip(&'a mut ZipWriter<&'b mut File>),
+    Zip(&'a mut ZipWriter<ZipOutput<&'b mut File>>),
     Seven(&'a mut ArchiveWriter<&'b mut File>),
 }
 enum Block {
