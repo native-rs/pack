@@ -1,0 +1,38 @@
+name: Pack ZIP creation A-B on Windows
+on:
+  push:
+    branches: [qa/pack-zip-output-win-20261220]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: baseline
+          ref: b72c342d6406d96651cf365872b39673fa26d8ba
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo +1.100.1 build --locked --release -p native-pack --bin native-pack
+        working-directory: baseline
+      - run: cargo +1.100.1 build --locked --release -p native-pack --bin native-pack
+        working-directory: candidate
+      - name: Warm same tree, alternate processes, verify every produced Pack ZIP matches main byte for byte
+        shell: pwsh
+        run: |
+          $seven = (Get-Command 7z.exe).Source
+          & $seven i | Select-Object -First 4
+          python candidate/scripts/qa-bench-zip-create.py "$pwd/baseline/target/release/native-pack.exe" "$pwd/candidate/target/release/native-pack.exe" $seven "$env:RUNNER_TEMP" 12 "$pwd/zip-create-results.json"
+          exit $LastExitCode
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: pack-zip-ab-windows
+          path: zip-create-results.json
+          if-no-files-found: warn
