@@ -20,4 +20,4 @@ tempfile = "3"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-native-fs = { git = "https://github.com/native-rs/sdk", rev = "574731e9dc90ef4985a619110fac1a3755969201" }
+native-fs = { git = "https://github.com/native-rs/sdk", rev = "35d1269cde04449a270a553423f726feb9d98ee6" }
