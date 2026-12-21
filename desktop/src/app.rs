@@ -267,6 +267,7 @@ struct PackWindow {
     modal_focus: FocusHandle,
     format_focus: FocusHandle,
     dismiss_focus: FocusHandle,
+    accent_focus: FocusHandle,
 }
 
 impl PackWindow {
@@ -328,6 +329,7 @@ impl PackWindow {
             modal_focus: cx.focus_handle().tab_stop(true),
             format_focus: cx.focus_handle().tab_stop(true),
             dismiss_focus: cx.focus_handle().tab_stop(true),
+            accent_focus: cx.focus_handle(),
         };
         let theme = this.theme(window, cx);
         cx.set_global(theme);
@@ -980,7 +982,21 @@ impl PackWindow {
             }
         }
         if k == "tab" {
-            if let Some(modal) = self.modal {
+            if self.modal == Some(Modal::Accent) {
+                // The wheel and its reset button keep their own stops; walk to the next
+                // one inside the dialog instead of the window behind it.
+                for _ in 0..32 {
+                    if mods.shift {
+                        w.focus_prev(cx)
+                    } else {
+                        w.focus_next(cx)
+                    }
+                    if self.dismiss_focus.is_focused(w) || self.accent_focus.contains_focused(w, cx)
+                    {
+                        break;
+                    }
+                }
+            } else if let Some(modal) = self.modal {
                 let handles = match modal {
                     Modal::Create => vec![
                         self.name.focus_handle(cx),
@@ -2166,20 +2182,22 @@ impl PackWindow {
                 let own = Accent::of_app("pack");
                 body = body
                     .child(
-                        AccentPicker::new(
-                            "accent",
-                            Profile::app_accent(&self.look, "pack").unwrap_or(own),
-                            own,
-                            "Кнопка",
-                            "Выбранная строка",
-                            "Цвет приложения",
-                        )
-                        .on_change(cx.listener(
-                            move |this, accent: &Accent, _, cx| {
-                                this.set_accent((*accent != own).then_some(*accent));
-                                cx.notify();
-                            },
-                        )),
+                        div().track_focus(&self.accent_focus).child(
+                            AccentPicker::new(
+                                "accent",
+                                Profile::app_accent(&self.look, "pack").unwrap_or(own),
+                                own,
+                                "Кнопка",
+                                "Выбранная строка",
+                                "Цвет приложения",
+                            )
+                            .on_change(cx.listener(
+                                move |this, accent: &Accent, _, cx| {
+                                    this.set_accent((*accent != own).then_some(*accent));
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                     )
                     .when(self.accent_failed, |body| {
                         body.child(
