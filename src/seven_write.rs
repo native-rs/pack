@@ -67,15 +67,18 @@ const WINDOWS: u64 = 4;
 const SHINGLE: usize = size_of::<u64>();
 const STRIDE: usize = 4;
 
-/// Whether the second half of `window` repeats 11 or more bytes of the first half: one
-/// 8-byte shingle of every 4 in the first half is looked up at every offset of the second.
+/// Whether at least 2 % of the second half of `window` repeats the first half: one 8-byte
+/// shingle of every 4 in the first half is looked up at every offset of the second. Less
+/// than that is padding between packed members, not a repeat worth compressing for.
 fn repeats(window: &[u8]) -> bool {
     let (before, after) = window.split_at(window.len() / 2);
     let word = |bytes: &[u8]| u64::from_ne_bytes(bytes.try_into().unwrap());
     let seen: HashSet<u64> = before.windows(SHINGLE).step_by(STRIDE).map(word).collect();
-    after
+    let found = after
         .windows(SHINGLE)
-        .any(|bytes| seen.contains(&word(bytes)))
+        .filter(|bytes| seen.contains(&word(bytes)))
+        .count();
+    found * 50 >= after.len()
 }
 
 #[cfg(test)]
@@ -107,6 +110,15 @@ mod tests {
             assert_eq!(noise.stream_position()?, 0);
             assert!(!packed(&mut noise, len as u64 - 1, far)?);
         }
+
+        // A TAR of packed files: zero padding repeats, but it is under 2 % of the data.
+        let mut padded = tempfile::tempfile()?;
+        let mut archive = bytes.clone();
+        for member in archive.chunks_mut(256 * 1024) {
+            member[..512].fill(0);
+        }
+        padded.write_all(&archive)?;
+        assert!(packed(&mut padded, len as u64, true)?);
 
         // The same 128 KiB of noise over and over: DEFLATE sees nothing, LZMA2 does.
         let mut records = tempfile::tempfile()?;
