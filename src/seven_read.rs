@@ -1,5 +1,6 @@
 //! Decode the blocks of a 7z archive on several threads.
-//! A block is decoded by one thread; the dictionaries of all threads share Pack's limit.
+//! A block is decoded by one thread. The threads split Pack's dictionary limit, so together
+//! they stay within what one block was allowed before.
 use super::*;
 use sevenz_rust2::{Archive, BlockDecoder, Password};
 use std::io::SeekFrom;
