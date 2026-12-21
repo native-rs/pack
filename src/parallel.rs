@@ -140,7 +140,6 @@ fn compress(batch: Vec<Job>) -> io::Result<(Block, u64, u64)> {
 
 pub(super) fn batch(
     queue: &mut Vec<(PathBuf, String)>,
-    seen: &mut HashSet<String>,
     mut output: Destination<'_, '_>,
     current: &mut Progress,
     cancelled: &impl Fn() -> bool,
@@ -180,13 +179,8 @@ pub(super) fn batch(
         }
         batches.push(group);
     }
-    if batches.len() < 2 {
+    if batches.is_empty() {
         return Ok(false);
-    }
-    for (_, name, _) in batches.iter().flatten() {
-        if !seen.insert(name.to_lowercase()) {
-            return Err(invalid("У выбранных файлов или папок совпадают имена"));
-        }
     }
     queue.truncate(index);
     if let Destination::Zip(zip) = &mut output
@@ -346,7 +340,6 @@ mod tests {
         let mut stats = Progress::default();
         assert!(batch(
             &mut queue,
-            &mut HashSet::new(),
             Destination::Seven(&mut writer),
             &mut stats,
             &|| false,

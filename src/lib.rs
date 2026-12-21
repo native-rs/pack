@@ -1,6 +1,5 @@
 //! Archive operations shared by the Pack window and the command-line interface.
 mod containers;
-#[cfg(feature = "experimental-7z-parallel")]
 mod seven_write;
 mod tar_io;
 mod zip_input;
@@ -484,27 +483,11 @@ pub fn create(
 
         let mut buffer = vec![0; 128 * 1024];
         let mut seen = HashSet::new();
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        while !queue.is_empty() {
-            let output = match &mut writer {
-                Output::Zip(zip) => Some(parallel::Destination::Zip(zip)),
-                Output::Seven(seven) => Some(parallel::Destination::Seven(seven)),
-                Output::Tar(_) => None,
-            };
-            if let Some(output) = output
-                && parallel::batch(
-                    &mut queue,
-                    &mut seen,
-                    output,
-                    &mut current,
-                    &cancelled,
-                    &mut progress,
-                    workers,
-                )?
-            {
-                continue;
-            }
-            let (source, entry_name) = queue.pop().unwrap();
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        // Folders go to the archive while the tree is walked. ZIP and 7z files wait in
+        // `files`, so a run of small ones is not cut short by every folder between them.
+        let mut files = Vec::new();
+        while let Some((source, entry_name)) = queue.pop() {
             check_cancelled(&cancelled)?;
             if !seen.insert(entry_name.to_lowercase()) {
                 return Err(invalid("У выбранных файлов или папок совпадают имена"));
@@ -548,68 +531,102 @@ pub fn create(
                 }
                 children.sort_unstable_by(|a, b| b.1.cmp(&a.1));
                 queue.extend(children);
-            } else if metadata.is_file() {
-                let mut report = |bytes| {
-                    current.bytes += bytes;
-                    progress(current);
+            } else if !metadata.is_file() {
+                return Err(invalid("Поддерживаются только обычные файлы и папки"));
+            } else if let Output::Tar(tar) = &mut writer {
+                let reader = tar_io::Meter {
+                    input: File::open(source)?.take(metadata.len()),
+                    cancelled: &cancelled,
+                    progress: &mut |bytes| {
+                        current.bytes += bytes;
+                        progress(current);
+                    },
                 };
-                match &mut writer {
-                    Output::Zip(zip) => {
-                        let options = SimpleFileOptions::default()
-                            .compression_method(compression_method(&source))
-                            .large_file(metadata.len() >= 0xFFFF_0000);
-                        let mut input = File::open(source)?;
-                        zip.start_file(entry_name, options).map_err(zip_error)?;
-                        transfer(&mut input, zip, &mut buffer, &cancelled, &mut report)?;
-                    }
-                    Output::Seven(seven) => {
-                        let length = metadata.len();
-                        let file = File::open(source)?;
-                        #[cfg(feature = "experimental-7z-parallel")]
-                        let (file, options) = {
-                            let mut file = file;
-                            let options =
-                                seven_write::options(&mut file, length, workers, &cancelled)?;
-                            (file, options)
-                        };
-                        #[cfg(not(feature = "experimental-7z-parallel"))]
-                        let options: Option<Lzma2Options> = None;
-                        let parallel = options.is_some();
-                        if let Some(options) = options {
-                            seven.set_content_methods(vec![options.into()]);
-                        }
-                        let reader = tar_io::Meter {
-                            input: file.take(length),
-                            cancelled: &cancelled,
-                            progress: &mut report,
-                        };
-                        let result = seven
-                            .push_archive_entry(ArchiveEntry::new_file(&entry_name), Some(reader))
-                            .map(|entry| entry.size());
-                        if parallel {
-                            seven.set_content_methods(vec![Lzma2Options::from_level(1).into()]);
-                        }
-                        check_cancelled(&cancelled)?;
-                        if result.map_err(io::Error::other)? != length {
-                            return Err(invalid("Исходный файл изменился"));
-                        }
-                    }
-                    Output::Tar(tar) => {
-                        let reader = tar_io::Meter {
-                            input: File::open(source)?.take(metadata.len()),
-                            cancelled: &cancelled,
-                            progress: &mut report,
-                        };
-                        let result = tar.add(&entry_name, &metadata, reader);
-                        check_cancelled(&cancelled)?;
-                        result?;
-                    }
-                }
+                let result = tar.add(&entry_name, &metadata, reader);
+                check_cancelled(&cancelled)?;
+                result?;
                 current.files += 1;
                 progress(current);
             } else {
-                return Err(invalid("Поддерживаются только обычные файлы и папки"));
+                files.push((source, entry_name));
             }
+        }
+        files.reverse();
+        let mut queue = files;
+        while !queue.is_empty() {
+            let output = match &mut writer {
+                Output::Zip(zip) => parallel::Destination::Zip(zip),
+                Output::Seven(seven) => parallel::Destination::Seven(seven),
+                Output::Tar(_) => unreachable!("TAR members are written during the walk"),
+            };
+            if parallel::batch(
+                &mut queue,
+                output,
+                &mut current,
+                &cancelled,
+                &mut progress,
+                workers,
+            )? {
+                continue;
+            }
+            let (source, entry_name) = queue.pop().unwrap();
+            check_cancelled(&cancelled)?;
+            let metadata = source.symlink_metadata()?;
+            if !metadata.is_file() {
+                return Err(invalid("Исходный файл изменился"));
+            }
+            let mut report = |bytes| {
+                current.bytes += bytes;
+                progress(current);
+            };
+            match &mut writer {
+                Output::Zip(zip) => {
+                    let mut input = File::open(&source)?;
+                    let method = if seven_write::packed(&mut input, metadata.len())? {
+                        CompressionMethod::Stored
+                    } else {
+                        compression_method(&source)
+                    };
+                    let options = SimpleFileOptions::default()
+                        .compression_method(method)
+                        .large_file(metadata.len() >= 0xFFFF_0000);
+                    zip.start_file(entry_name, options).map_err(zip_error)?;
+                    transfer(&mut input, zip, &mut buffer, &cancelled, &mut report)?;
+                }
+                Output::Seven(seven) => {
+                    let length = metadata.len();
+                    let mut file = File::open(&source)?;
+                    let options = if compression_method(&source) == CompressionMethod::Stored
+                        || seven_write::packed(&mut file, length)?
+                    {
+                        Some(sevenz_rust2::EncoderMethod::COPY.into())
+                    } else {
+                        seven_write::options(length, workers).map(Into::into)
+                    };
+                    let changed = options.is_some();
+                    if let Some(options) = options {
+                        seven.set_content_methods(vec![options]);
+                    }
+                    let reader = tar_io::Meter {
+                        input: file.take(length),
+                        cancelled: &cancelled,
+                        progress: &mut report,
+                    };
+                    let result = seven
+                        .push_archive_entry(ArchiveEntry::new_file(&entry_name), Some(reader))
+                        .map(|entry| entry.size());
+                    if changed {
+                        seven.set_content_methods(vec![Lzma2Options::from_level(1).into()]);
+                    }
+                    check_cancelled(&cancelled)?;
+                    if result.map_err(io::Error::other)? != length {
+                        return Err(invalid("Исходный файл изменился"));
+                    }
+                }
+                Output::Tar(_) => unreachable!("TAR members are written during the walk"),
+            }
+            current.files += 1;
+            progress(current);
         }
 
         match writer {

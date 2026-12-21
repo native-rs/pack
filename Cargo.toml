@@ -5,10 +5,6 @@ edition = "2024"
 rust-version = "1.100"
 publish = false
 
-# Internal benchmark only; not enabled for Pack installers.
-[features]
-experimental-7z-parallel = []
-
 [workspace]
 members = ["desktop"]
 default-members = ["."]
