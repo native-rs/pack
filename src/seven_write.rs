@@ -1,5 +1,6 @@
 //! One large member: bounded LZMA2 parallelism, and no compression for packed data.
 use std::{
+    collections::HashSet,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
 };
@@ -28,8 +29,10 @@ const SAMPLE: usize = 32 * 1024;
 
 /// Whether a member of at least two chunks is already packed: video, an archive, encrypted
 /// data. Evenly spaced samples that DEFLATE shrinks by under 2 % mean compressing the whole
-/// member would only cost time. Leaves `file` at its start.
-pub(super) fn packed(file: &mut File, len: u64) -> io::Result<bool> {
+/// member would only cost time. With `far`, LZMA2 would also find a repeat DEFLATE cannot
+/// see, so a window of the dictionary size must not repeat any of its bytes either.
+/// Leaves `file` at its start.
+pub(super) fn packed(file: &mut File, len: u64, far: bool) -> io::Result<bool> {
     if len < CHUNK * 2 {
         return Ok(false);
     }
@@ -42,8 +45,37 @@ pub(super) fn packed(file: &mut File, len: u64) -> io::Result<bool> {
         file.read_exact(&mut sample)?;
         out.write_all(&sample)?;
     }
+    let mut packed = out.finish()?.len() as u64 * 100 >= SAMPLES * SAMPLE as u64 * 98;
+    if packed && far {
+        let mut window = vec![0; DICTIONARY as usize];
+        for index in 0..WINDOWS {
+            file.seek(SeekFrom::Start(
+                (len - DICTIONARY as u64) / (WINDOWS - 1) * index,
+            ))?;
+            file.read_exact(&mut window)?;
+            if repeats(&window) {
+                packed = false;
+                break;
+            }
+        }
+    }
     file.rewind()?;
-    Ok(out.finish()?.len() as u64 * 100 >= SAMPLES * SAMPLE as u64 * 98)
+    Ok(packed)
+}
+
+const WINDOWS: u64 = 4;
+const SHINGLE: usize = size_of::<u64>();
+const STRIDE: usize = 4;
+
+/// Whether the second half of `window` repeats 11 or more bytes of the first half: one
+/// 8-byte shingle of every 4 in the first half is looked up at every offset of the second.
+fn repeats(window: &[u8]) -> bool {
+    let (before, after) = window.split_at(window.len() / 2);
+    let word = |bytes: &[u8]| u64::from_ne_bytes(bytes.try_into().unwrap());
+    let seen: HashSet<u64> = before.windows(SHINGLE).step_by(STRIDE).map(word).collect();
+    after
+        .windows(SHINGLE)
+        .any(|bytes| seen.contains(&word(bytes)))
 }
 
 #[cfg(test)]
@@ -70,13 +102,24 @@ mod tests {
             word.copy_from_slice(&state.to_le_bytes());
         }
         noise.write_all(&bytes)?;
-        assert!(packed(&mut noise, len as u64)?);
-        assert_eq!(noise.stream_position()?, 0);
-        assert!(!packed(&mut noise, len as u64 - 1)?);
+        for far in [false, true] {
+            assert!(packed(&mut noise, len as u64, far)?);
+            assert_eq!(noise.stream_position()?, 0);
+            assert!(!packed(&mut noise, len as u64 - 1, far)?);
+        }
+
+        // The same 128 KiB of noise over and over: DEFLATE sees nothing, LZMA2 does.
+        let mut records = tempfile::tempfile()?;
+        for _ in 0..len / (128 * 1024) {
+            records.write_all(&bytes[..128 * 1024])?;
+        }
+        assert!(packed(&mut records, len as u64, false)?);
+        assert!(!packed(&mut records, len as u64, true)?);
+        assert_eq!(records.stream_position()?, 0);
 
         let mut text = tempfile::tempfile()?;
         text.write_all(&b"native. Pack ".repeat(len / 13 + 1)[..len])?;
-        assert!(!packed(&mut text, len as u64)?);
+        assert!(!packed(&mut text, len as u64, true)?);
         Ok(())
     }
 }

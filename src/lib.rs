@@ -582,7 +582,7 @@ pub fn create(
             match &mut writer {
                 Output::Zip(zip) => {
                     let mut input = File::open(&source)?;
-                    let method = if seven_write::packed(&mut input, metadata.len())? {
+                    let method = if seven_write::packed(&mut input, metadata.len(), false)? {
                         CompressionMethod::Stored
                     } else {
                         compression_method(&source)
@@ -597,7 +597,7 @@ pub fn create(
                     let length = metadata.len();
                     let mut file = File::open(&source)?;
                     let options = if compression_method(&source) == CompressionMethod::Stored
-                        || seven_write::packed(&mut file, length)?
+                        || seven_write::packed(&mut file, length, true)?
                     {
                         Some(sevenz_rust2::EncoderMethod::COPY.into())
                     } else {
