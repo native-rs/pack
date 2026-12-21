@@ -9,10 +9,10 @@ publish = false
 async-channel = "2"
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
-native-contracts = { git = "https://github.com/native-rs/sdk", rev = "a8fdbf43fd90306c808fd80a883fa5bf70633e84" }
+native-contracts = { git = "https://github.com/native-rs/sdk", rev = "5979cf636f887bbd5fd2abf98eaff44d8811943a" }
 native-pack = { path = ".." }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
-native-ui = { git = "https://github.com/native-rs/sdk", rev = "a8fdbf43fd90306c808fd80a883fa5bf70633e84", features = ["gpui"] }
+native-ui = { git = "https://github.com/native-rs/sdk", rev = "5979cf636f887bbd5fd2abf98eaff44d8811943a", features = ["gpui"] }
 
 [build-dependencies]
 embed-resource = "3"

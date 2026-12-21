@@ -302,6 +302,19 @@ try {
         if ((Get-FileHash -LiteralPath $sentinel).Hash -ne $old) { throw 'Existing extraction was overwritten' }
         if ((Get-FileHash -LiteralPath $zipPath).Hash -ne $zipHash) { throw 'Original archive changed' }
         $null = Save-Capture "$t-extracted"
+        # Pack's own colour: More > the fourth item > a point of the wheel.
+        Click-Pack 28 $CommandY -FromRight
+        1..4 | ForEach-Object { Send-Key 0x28 }
+        Send-Key 0x0D
+        $null = Save-Capture "$t-accent"
+        Click-Pack 171 202
+        $null = Save-Capture "$t-accent-chosen"
+        $look = Join-Path $work "profile-$t/native/core/look.v1.txt"
+        if (!(Test-Path -LiteralPath $look) -or (Get-Content -LiteralPath $look -Raw) -notmatch 'accent\.pack=#') {
+            throw 'The colour wheel did not save the accent of Pack'
+        }
+        Send-Key 0x1B
+        $null = Save-Capture "$t-accent-applied"
         $results += [pscustomobject]@{
             Theme=$t; Dpi=$view.Dpi; Width=$view.Width; Height=$view.Height
             Filtered=$true; FolderAndBack=$true; InvalidOpenTest=(-not $SkipBrokenArchiveDialog)

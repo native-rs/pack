@@ -12,10 +12,11 @@ use gpui::{prelude::*, *};
 use native_contracts::{Action, read_frame};
 use native_pack::{ExtractStage, Format, Progress, create, extract_beside_observed, inspect};
 use native_ui::{
-    ButtonKind as Button, ColorScheme, Control, Interaction, Material, Profile, Rgb, ThemeMode,
+    Accent, ButtonKind as Button, ColorScheme, Control, Interaction, Material, Profile, Rgb,
+    ThemeMode,
     gpui_kit::{
-        InputEvent, InputState, NativeTheme, Progress as DesignProgress, dip, gpui_rgb, gpui_rgba,
-        init, painted,
+        AccentPicker, InputEvent, InputState, NativeTheme, Progress as DesignProgress, dip,
+        gpui_rgb, gpui_rgba, init, painted,
     },
 };
 
@@ -88,7 +89,10 @@ pub fn run() {
     gpui_platform::application().run(move |cx| {
         // SDK owns the profile, painter and text input; Pack keeps its archive layout.
         init(
-            design_profile(native_contracts::core::preferences("native.pack").theme),
+            design_profile(
+                native_contracts::core::preferences("native.pack").theme,
+                &native_ui::look(),
+            ),
             cx,
         );
         let options = WindowOptions {
@@ -173,6 +177,7 @@ enum Menu {
 enum Modal {
     Create,
     Formats,
+    Accent,
     ConfirmClose,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -212,6 +217,7 @@ enum Cmd {
     ResultFolder,
     CloseArchive,
     ShowFormats,
+    ShowAccent,
     ArchiveMenu,
     Dismiss,
     ConfirmClose,
@@ -226,6 +232,9 @@ enum Cmd {
 
 struct PackWindow {
     core_theme: native_contracts::core::Theme,
+    /// The look shared by all applications; Pack's accent is in it.
+    look: String,
+    accent_failed: bool,
     document: Option<Document>,
     folder: Id,
     back: Vec<Id>,
@@ -285,6 +294,8 @@ impl PackWindow {
         );
         let mut this = Self {
             core_theme: native_contracts::core::preferences("native.pack").theme,
+            look: native_ui::look(),
+            accent_failed: false,
             document: None,
             folder: ROOT,
             back: Vec::new(),
@@ -831,6 +842,13 @@ impl PackWindow {
                 self.modal = Some(Modal::Formats);
                 self.dismiss_focus.focus(w, cx);
             }
+            Cmd::ShowAccent => {
+                // Hub may have changed it since Pack started.
+                self.look = native_ui::look();
+                self.accent_failed = false;
+                self.modal = Some(Modal::Accent);
+                self.dismiss_focus.focus(w, cx);
+            }
             Cmd::ArchiveMenu if self.job.is_none() => {
                 if let Some(previous) = self.open_menu_enabled {
                     match open_menu::set_enabled(!previous) {
@@ -916,7 +934,7 @@ impl PackWindow {
         if let Some(menu) = self.menu {
             let count = match menu {
                 Menu::New => 2,
-                Menu::More => 4,
+                Menu::More => 5,
                 Menu::Format => FORMATS.len(),
             };
             if matches!(k, "down" | "up") {
@@ -939,13 +957,15 @@ impl PackWindow {
                         Cmd::CopyPath,
                         Cmd::CloseArchive,
                         Cmd::ShowFormats,
+                        Cmd::ShowAccent,
                         Cmd::ArchiveMenu,
                     ][i],
                     Menu::Format => Cmd::Format(i),
                 };
                 if menu != Menu::More
                     || i == 2
-                    || (i == 3 && self.open_menu_enabled.is_some() && self.job.is_none())
+                    || i == 3
+                    || (i == 4 && self.open_menu_enabled.is_some() && self.job.is_none())
                     || (i < 2 && self.document.is_some() && self.job.is_none())
                 {
                     self.act(cmd, w, cx);
@@ -968,7 +988,7 @@ impl PackWindow {
                         self.dismiss_focus.clone(),
                         self.modal_focus.clone(),
                     ],
-                    Modal::Formats => vec![self.dismiss_focus.clone()],
+                    Modal::Formats | Modal::Accent => vec![self.dismiss_focus.clone()],
                     Modal::ConfirmClose => {
                         vec![self.dismiss_focus.clone(), self.modal_focus.clone()]
                     }
@@ -1151,7 +1171,7 @@ fn stack() -> Div {
     div().flex().min_w_0().flex_col()
 }
 
-fn design_profile(theme: native_contracts::core::Theme) -> Profile {
+fn design_profile(theme: native_contracts::core::Theme, look: &str) -> Profile {
     let mode = match theme {
         native_contracts::core::Theme::System => ThemeMode::System,
         native_contracts::core::Theme::Light => ThemeMode::Light,
@@ -1160,13 +1180,22 @@ fn design_profile(theme: native_contracts::core::Theme) -> Profile {
     Profile {
         mode,
         material: Material::Solid,
-        ..Profile::DEFAULT
+        ..Profile::from_stored_for(look, "pack")
     }
 }
 
 impl PackWindow {
+    /// `None` returns Pack to its own colour.
+    fn set_accent(&mut self, accent: Option<Accent>) {
+        let saved =
+            native_ui::edit_look(|look| Profile::with_app_accent(look, "pack", accent)).is_ok();
+        self.accent_failed = !saved;
+        if saved {
+            self.look = native_ui::look();
+        }
+    }
     fn theme(&self, window: &Window, cx: &App) -> NativeTheme {
-        let profile = design_profile(self.core_theme);
+        let profile = design_profile(self.core_theme, &self.look);
         let system_dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -1992,6 +2021,14 @@ impl PackWindow {
                         2,
                     ))
                     .child(item(
+                        "accent",
+                        "Цвет Pack…",
+                        Some(glyph!("color")),
+                        Cmd::ShowAccent,
+                        false,
+                        3,
+                    ))
+                    .child(item(
                         "archive-menu",
                         if self.open_menu_enabled == Some(true) {
                             "Убрать «Открыть в Pack»"
@@ -2001,7 +2038,7 @@ impl PackWindow {
                         None,
                         Cmd::ArchiveMenu,
                         self.open_menu_enabled.is_none() || self.job.is_some(),
-                        3,
+                        4,
                     ));
             }
             Menu::Format => {}
@@ -2013,6 +2050,7 @@ impl PackWindow {
         let title = match kind {
             Modal::Create => "Новый архив",
             Modal::Formats => "Поддержка форматов",
+            Modal::Accent => "Цвет Pack",
             Modal::ConfirmClose => "Закрыть Pack?",
         };
         let mut body = stack().p(px(17.)).gap(px(8.)).child(
@@ -2124,6 +2162,33 @@ impl PackWindow {
                 body=body.child(div().text_color(gpui_rgb(c.muted)).child("Открытие и распаковка: ZIP, 7z, RAR, TAR, TAR.GZ, TGZ. Создание: ZIP, 7z, TAR, TAR.GZ, TGZ."))
                     .child(div().text_color(gpui_rgb(c.muted)).child("Pack не создаёт RAR и не распаковывает архивы с паролем."));
             }
+            Modal::Accent => {
+                let own = Accent::of_app("pack");
+                body = body
+                    .child(
+                        AccentPicker::new(
+                            "accent",
+                            Profile::app_accent(&self.look, "pack").unwrap_or(own),
+                            own,
+                            "Кнопка",
+                            "Выбранная строка",
+                            "Цвет приложения",
+                        )
+                        .on_change(cx.listener(
+                            move |this, accent: &Accent, _, cx| {
+                                this.set_accent((*accent != own).then_some(*accent));
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .when(self.accent_failed, |body| {
+                        body.child(
+                            div()
+                                .text_color(gpui_rgb(c.danger))
+                                .child("Не удалось сохранить цвет."),
+                        )
+                    });
+            }
             Modal::ConfirmClose => {
                 body = body.child(
                     div()
@@ -2142,7 +2207,7 @@ impl PackWindow {
             .bg(gpui_rgb(c.canvas))
             .child(self.button(
                 "dialog-dismiss",
-                if kind == Modal::Formats {
+                if matches!(kind, Modal::Formats | Modal::Accent) {
                     "Закрыть"
                 } else {
                     "Отмена"
@@ -2156,7 +2221,7 @@ impl PackWindow {
                 w,
                 cx,
             ));
-        if kind != Modal::Formats {
+        if !matches!(kind, Modal::Formats | Modal::Accent) {
             foot = foot.child(self.button(
                 "dialog-action",
                 if kind == Modal::Create {
@@ -2195,7 +2260,8 @@ impl PackWindow {
             ))
             .child(
                 stack()
-                    .w(px(420.))
+                    // The wheel and its samples stay side by side.
+                    .w(px(if kind == Modal::Accent { 480. } else { 420. }))
                     .max_w(relative(0.94))
                     .overflow_hidden()
                     .bg(gpui_rgb(c.raised))
