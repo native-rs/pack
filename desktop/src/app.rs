@@ -1123,26 +1123,7 @@ fn icon(asset: &'static [u8], color: Rgb, n: f32) -> Svg {
         .text_color(gpui_rgb(color))
 }
 fn file_symbol(node: &archive_view::Node) -> Img {
-    static FOLDER: OnceLock<Arc<Image>> = OnceLock::new();
-    static PDF: OnceLock<Arc<Image>> = OnceLock::new();
-    static SHEET: OnceLock<Arc<Image>> = OnceLock::new();
-    static WORD: OnceLock<Arc<Image>> = OnceLock::new();
-    static TEXT: OnceLock<Arc<Image>> = OnceLock::new();
-    let (cache, data) = if node.is_dir {
-        (&FOLDER, glyph!("file-folder"))
-    } else {
-        match node.extension() {
-            "pdf" => (&PDF, glyph!("file-pdf")),
-            "xls" | "xlsx" => (&SHEET, glyph!("file-sheet")),
-            "doc" | "docx" => (&WORD, glyph!("file-word")),
-            _ => (&TEXT, glyph!("file-text")),
-        }
-    };
-    img(cache
-        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Svg, data.to_vec())))
-        .clone())
-    .size(px(16.))
-    .flex_shrink_0()
+    native_ui::gpui_kit::file_mark(native_ui::FileKind::of(&node.name, node.is_dir), 16.)
 }
 fn row() -> Div {
     div().flex().min_w_0().items_center()
