@@ -2192,8 +2192,12 @@ impl PackWindow {
                                 "Цвет приложения",
                             )
                             .on_change(cx.listener(
-                                move |this, accent: &Accent, _, cx| {
+                                move |this, accent: &Accent, w, cx| {
                                     this.set_accent((*accent != own).then_some(*accent));
+                                    if *accent == own {
+                                        // The reset button is now disabled and cannot keep focus.
+                                        this.dismiss_focus.focus(w, cx);
+                                    }
                                     cx.notify();
                                 },
                             )),
