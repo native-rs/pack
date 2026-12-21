@@ -1,5 +1,6 @@
 //! Archive operations shared by the Pack window and the command-line interface.
 mod containers;
+mod seven_read;
 mod seven_write;
 mod tar_io;
 mod zip_input;
@@ -57,6 +58,11 @@ use std::{
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender},
+    },
+    time::Duration,
 };
 
 use tempfile::NamedTempFile;
@@ -313,29 +319,77 @@ fn unpack_observed(
     let destination = reserve_folder(destination, allow_suffix, &cancelled)?;
     stage(ExtractStage::Destination(destination.clone()));
     let mut current = Progress::default();
+    if fmt == Format::Seven {
+        let stopped = AtomicBool::new(false);
+        // Written bytes, or a finished file. The worker then waits for the reply, so that a
+        // cancellation requested from `progress` stops it before the next member.
+        let (send, receive) = mpsc::channel::<Result<u64, SyncSender<()>>>();
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let entries = std::thread::scope(|scope| {
+            let (input, paths, destination, stopped) = (&input, &paths, &destination, &stopped);
+            let decoder = scope.spawn(move || {
+                seven_read::decode(input, workers, stopped, &|buffer, position, entry, item| {
+                    let planned = paths
+                        .get(position)
+                        .ok_or_else(|| invalid("Архив изменился"))?;
+                    let file = write_member(
+                        destination,
+                        planned,
+                        Some(entry),
+                        item,
+                        buffer,
+                        &|| stopped.load(Ordering::Relaxed),
+                        |bytes| _ = send.send(Ok(bytes)),
+                    )?;
+                    if file {
+                        let (reply, handled) = mpsc::sync_channel(1);
+                        if send.send(Err(reply)).is_ok() {
+                            _ = handled.recv();
+                        }
+                    }
+                    Ok(())
+                })
+            });
+            loop {
+                let reply = match receive.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Ok(bytes)) => {
+                        current.bytes += bytes;
+                        None
+                    }
+                    Ok(Err(reply)) => {
+                        current.files += 1;
+                        Some(reply)
+                    }
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                progress(current);
+                if cancelled() {
+                    stopped.store(true, Ordering::Relaxed);
+                }
+                if let Some(reply) = reply {
+                    _ = reply.send(());
+                }
+            }
+            decoder
+                .join()
+                .map_err(|_| invalid("Ошибка декодирования 7z"))?
+        })?;
+        if entries != paths.len() {
+            return Err(invalid("Архив изменился"));
+        }
+        return Ok((current, destination));
+    }
     let mut buffer = vec![0; 128 * 1024];
     let mut paths = paths.into_iter();
     let mut write_entry = |item: &mut dyn Read, entry: Option<Entry>| -> io::Result<()> {
         check_cancelled(&cancelled)?;
-        let (relative, dir, size) = paths.next().ok_or_else(|| invalid("Архив изменился"))?;
-        if let Some(entry) = entry
-            && (entry.is_dir != dir
-                || entry.size != size
-                || relative_path(&entry.name)? != relative)
-        {
-            return Err(invalid("Архив изменился"));
-        }
-        let target = destination.join(relative);
-        if dir {
-            return fs::create_dir_all(&target);
-        }
-        let parent = target.parent().unwrap_or(&destination);
-        fs::create_dir_all(parent)?;
-        let mut temporary = NamedTempFile::new_in(parent)?;
-        let initial_bytes = current.bytes;
-        transfer(
-            &mut item.take(size.saturating_add(1)),
-            &mut temporary,
+        let planned = paths.next().ok_or_else(|| invalid("Архив изменился"))?;
+        let file = write_member(
+            &destination,
+            &planned,
+            entry,
+            item,
             &mut buffer,
             &cancelled,
             |bytes| {
@@ -343,16 +397,10 @@ fn unpack_observed(
                 progress(current);
             },
         )?;
-        if current.bytes - initial_bytes != size {
-            return Err(invalid("Размер извлечённого файла не совпадает с архивом"));
+        if file {
+            current.files += 1;
+            progress(current);
         }
-        temporary.as_file().sync_data()?;
-        check_cancelled(&cancelled)?;
-        temporary
-            .persist_noclobber(target)
-            .map_err(|error| error.error)?;
-        current.files += 1;
-        progress(current);
         Ok(())
     };
     if let Some(mut zip) = zip.take() {
@@ -360,9 +408,9 @@ fn unpack_observed(
             let mut item = zip.by_index(i).map_err(zip_error)?;
             write_entry(&mut item, None)?;
         }
-    } else if matches!(fmt, Format::Rar | Format::Seven) {
+    } else if fmt == Format::Rar {
         input.rewind()?;
-        containers::decode(&mut input, fmt, &cancelled, &mut write_entry)?;
+        containers::decode(&mut input, &cancelled, &mut write_entry)?;
     } else {
         input.rewind()?;
         tar_io::walk(&mut input, fmt == Format::TarGz, &cancelled, |e, reader| {
@@ -373,6 +421,51 @@ fn unpack_observed(
         return Err(invalid("Архив изменился"));
     }
     Ok((current, destination))
+}
+
+/// Writes one planned member under `destination` without replacing anything.
+/// Returns whether it was a file.
+fn write_member(
+    destination: &Path,
+    (relative, dir, size): &(PathBuf, bool, u64),
+    entry: Option<Entry>,
+    item: &mut dyn Read,
+    buffer: &mut [u8],
+    cancelled: &impl Fn() -> bool,
+    mut progress: impl FnMut(u64),
+) -> io::Result<bool> {
+    if let Some(entry) = entry
+        && (entry.is_dir != *dir || entry.size != *size || relative_path(&entry.name)? != *relative)
+    {
+        return Err(invalid("Архив изменился"));
+    }
+    let target = destination.join(relative);
+    if *dir {
+        fs::create_dir_all(&target)?;
+        return Ok(false);
+    }
+    let parent = target.parent().unwrap_or(destination);
+    fs::create_dir_all(parent)?;
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    let mut written = 0;
+    transfer(
+        &mut item.take(size.saturating_add(1)),
+        &mut temporary,
+        buffer,
+        cancelled,
+        |bytes| {
+            written += bytes;
+            progress(bytes);
+        },
+    )?;
+    if written != *size {
+        return Err(invalid("Размер извлечённого файла не совпадает с архивом"));
+    }
+    check_cancelled(cancelled)?;
+    temporary
+        .persist_noclobber(target)
+        .map_err(|error| error.error)?;
+    Ok(true)
 }
 
 // Claim the folder with a single filesystem operation. Never reuse an existing folder.
