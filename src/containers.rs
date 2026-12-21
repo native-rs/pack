@@ -4,8 +4,8 @@ use super::*;
 use sevenz_rust2::{ArchiveEntry, ArchiveReader, Password};
 use std::io::Cursor;
 use std::sync::mpsc::{self, SyncSender};
-const MEMORY: u64 = 256 * 1024 * 1024;
-fn seven(file: &mut File) -> io::Result<ArchiveReader<&mut File>> {
+pub(super) const MEMORY: u64 = 256 * 1024 * 1024;
+pub(super) fn seven(file: &mut File) -> io::Result<ArchiveReader<&mut File>> {
     let mut reader =
         ArchiveReader::new_with_memory_limit(file, Password::empty(), (MEMORY / 1024) as usize)
             .map_err(|error| {
@@ -18,7 +18,7 @@ fn seven(file: &mut File) -> io::Result<ArchiveReader<&mut File>> {
     reader.set_thread_count(1);
     Ok(reader)
 }
-fn entry(a: &ArchiveEntry) -> io::Result<Entry> {
+pub(super) fn entry(a: &ArchiveEntry) -> io::Result<Entry> {
     let attr = a.windows_attributes();
     if a.is_anti_item() || attr & 0x400 != 0 || (attr >> 16) & 0xf000 == 0xa000 {
         return Err(invalid("Ссылки и записи удаления не поддерживаются"));
@@ -93,26 +93,9 @@ pub(super) fn visit(
 
 pub(super) fn decode(
     file: &mut File,
-    fmt: Format,
     cancelled: &impl Fn() -> bool,
     mut consume: impl FnMut(&mut dyn Read, Option<Entry>) -> io::Result<()>,
 ) -> io::Result<()> {
-    if fmt == Format::Seven {
-        let mut reader = seven(file)?;
-        let mut failure = None;
-        let result = reader.for_each_entries(|raw, input| {
-            let item = entry(raw)?;
-            if let Err(e) = consume(input, Some(item)) {
-                failure = Some(e);
-                return Err(io::Error::other("Операция остановлена").into());
-            }
-            Ok(true)
-        });
-        if let Some(e) = failure {
-            return Err(e);
-        }
-        return result.map_err(io::Error::other);
-    }
     // rars pushes bytes through Write. A bounded pipe lets the normal Read
     // path check sizes and cancellation without buffering an entire member.
     let archive = rar(file)?;
