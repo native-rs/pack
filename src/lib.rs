@@ -347,7 +347,6 @@ fn unpack_observed(
         if current.bytes - initial_bytes != size {
             return Err(invalid("Размер извлечённого файла не совпадает с архивом"));
         }
-        temporary.as_file().sync_data()?;
         check_cancelled(&cancelled)?;
         temporary
             .persist_noclobber(target)
