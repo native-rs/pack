@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "tag": "v0.3.6",
+  "version": "0.3.6",
+  "release_commit": "8d0822f2c9faf6f962443091ace77aa0d5e3a389",
+  "release_tree": "f6fa77aa2b6eaf5eb280d3da9f59ee8b101f3937",
+  "expected_previous_latest": "v0.3.5",
+  "expected_previous_commit": "e61f4d314d00a626b922babf0586efae473ed8d2",
+  "payload_sha256": "761a442ad62ea392a29aa63434d1179c51b2492f2c3c283e3b949c688cc8c9d9",
+  "source": {
+    "repository": "native-rs/pack",
+    "run": 50987038912,
+    "workflow": ".github/workflows/pack-036-qa.yml",
+    "commit": "a5b0aa8f00f8fdbc6bc2bae3e216ff5466513cd4",
+    "steps": [
+      "Build exact desktop and standard installer, without publishing",
+      "Upgrade exact public 0.3.5 including locked-uninstaller rollback and normal packaged UI",
+      "Recheck installed context-menu ownership on identical candidate bytes"
+    ],
+    "qa_only_paths": [
+      ".github/workflows/pack-036-qa.yml",
+      "scripts/test-036-upgrade.ps1",
+      "scripts/test-036-menu.ps1"
+    ],
+    "records": {
+      "upgrade": "pack-036-upgrade/upgrade.json",
+      "menu": "pack-036-menu/pack-explorer.json",
+      "ui": "pack-036-upgrade/candidate/redesign-smoke.json",
+      "bridge": "pack-036-upgrade/bridge/sample.json"
+    },
+    "proof": {
+      "id": 17518110029,
+      "size": 1082101,
+      "name": "Pack-0.3.6-upgrade-and-ownership",
+      "sha256": "8b9134e2a80e1fa47ad077e0c131193d59bc6b19941b3cf975a362ee1eeb3155"
+    },
+    "package": {
+      "id": 17516768057,
+      "size": 7487001,
+      "name": "Pack-0.3.6-verified-not-published",
+      "sha256": "0555b11afcba4798cb023eb8ad4ba34902f4a5e15537421d15cf2e25746ac976"
+    }
+  },
+  "runtime_sdk": "67d01a2783b73f288c7a04e0262c3ce936ded147",
+  "installer_sdk": "67d01a2783b73f288c7a04e0262c3ce936ded147",
+  "design": "e488e7f63f20c4ba1b91cd7e6abf94af548e8d39",
+  "assets": {
+    "Pack-Preview-Setup-0.3.6-x64.exe": {
+      "bytes": 8359979,
+      "sha256": "0c09c2c5e516fa0aea3e9599216bdee59d3be64c6829ed5df6faf16d72eb694a"
+    },
+    "Pack-Preview-Setup-0.3.6-x64.exe.sha256": {
+      "bytes": 100,
+      "sha256": "49d202566917e5d156b621b0fca51f8c076d6bbd2eca1072e85c5ee35079e33f"
+    }
+  }
+}
