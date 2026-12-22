@@ -1,0 +1,35 @@
+name: Check published Pack 0.3.6 in released Hub resolver
+on:
+  push:
+    branches: ['qa/pack-036-public-hub']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: native-rs/hub
+          ref: 2bb65d77b4a263356e3af1228b842482e7f99aac
+          path: checked-hub
+          persist-credentials: false
+      - name: Fetch and verify the actual public Pack installer without credentials
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url='https://github.com/native-rs/pack/releases/download/v0.3.6/Pack-Preview-Setup-0.3.6-x64.exe'
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP/Pack036.exe" -TimeoutSec 120
+          if((Get-Item "$env:RUNNER_TEMP/Pack036.exe").Length -ne 8359979 -or (Get-FileHash "$env:RUNNER_TEMP/Pack036.exe").Hash -cne '0C09C2C5E516FA0AEA3E9599216BDEE59D3BE64C6829ED5DF6FAF16D72EB694A'){throw 'Public asset changed'}
+      - name: Check published Hub selector with real 0.3.5 and 0.3.6 installations
+        shell: pwsh
+        run: ./scripts/test-036-public-hub.ps1 -Package "$env:RUNNER_TEMP/Pack036.exe"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Pack-0.3.6-Hub-0.6.14-public-selector
+          path: pack-036-hub/
+          if-no-files-found: error
