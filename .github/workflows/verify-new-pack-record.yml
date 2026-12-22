@@ -1,0 +1,31 @@
+name: Verify new Pack release record (no publication)
+on:
+  pull_request:
+    paths:
+      - 'distribution/pack/v*.json'
+
+permissions: {contents: read, actions: read}
+jobs:
+  verify-record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate new release records against exact Windows artifacts and prior Latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s distribution/pack -p 'test_promote.py' -v
+          git diff --name-only --diff-filter=A -z "$BASE" "$HEAD" -- distribution/pack/ > "$RUNNER_TEMP/records"
+          while IFS= read -r -d '' file; do
+            if [[ "$file" =~ ^distribution/pack/v[0-9]+\.[0-9]+\.[0-9]+\.json$ ]]; then
+              python3 distribution/pack/verify.py "$file" "$RUNNER_TEMP/$(basename "$file" .json)-checked"
+            fi
+          done < "$RUNNER_TEMP/records"
