@@ -1,0 +1,61 @@
+name: Pack Windows archive comparison
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.*'
+      - 'scripts/perf/**'
+      - '.github/workflows/windows-archive-comparison.yml'
+  workflow_dispatch:
+
+permissions: {contents: read}
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          path: candidate
+      - name: Checkout published v0.3.5 source
+        uses: actions/checkout@v6
+        with:
+          ref: e61f4d314d00a626b922babf0586efae473ed8d2
+          persist-credentials: false
+          path: stable
+      - name: Checkout pre-durability-fix main
+        uses: actions/checkout@v6
+        with:
+          ref: ffe629f76608eb401319827f858609017460a18f
+          persist-credentials: false
+          path: prior
+      - name: Build exact three CLIs with same compiler and run fail-closed quality tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.100.1 --profile minimal
+          foreach ($rev in 'stable','prior','candidate') {
+            # Isolated targets avoid reusing one version's workspace binary for another.
+            cargo +1.100.1 build --release --locked -p native-pack --manifest-path "$rev/Cargo.toml" --target-dir "$env:RUNNER_TEMP/target-$rev" --bin native-pack
+          }
+          cargo +1.100.1 test --release --locked -p native-pack --manifest-path candidate/Cargo.toml --target-dir "$env:RUNNER_TEMP/target-candidate"
+      - name: Measure all processes on the same runner and check every round trip
+        shell: pwsh
+        env:
+          PACK_CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $seven = (Get-Command 7z.exe).Source
+          python candidate/scripts/perf/windows_archive.py "$env:RUNNER_TEMP/target-stable/release/native-pack.exe" "$env:RUNNER_TEMP/target-prior/release/native-pack.exe" "$env:RUNNER_TEMP/target-candidate/release/native-pack.exe" "$seven" "$pwd/stable" "$pwd/results"
+          Get-Content results/medians.md >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v5
+        with:
+          name: pack-windows-archive-comparison
+          path: results/
+          if-no-files-found: error
