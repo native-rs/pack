@@ -2745,7 +2745,7 @@ dependencies = [
 [[package]]
 name = "native-contracts"
 version = "0.1.0"
-source = "git+https://github.com/native-rs/sdk?rev=35d1269cde04449a270a553423f726feb9d98ee6#35d1269cde04449a270a553423f726feb9d98ee6"
+source = "git+https://github.com/native-rs/sdk?rev=67d01a2783b73f288c7a04e0262c3ce936ded147#67d01a2783b73f288c7a04e0262c3ce936ded147"
 dependencies = [
  "serde",
  "serde_json",
@@ -2755,7 +2755,7 @@ dependencies = [
 [[package]]
 name = "native-fs"
 version = "0.1.0"
-source = "git+https://github.com/native-rs/sdk?rev=35d1269cde04449a270a553423f726feb9d98ee6#35d1269cde04449a270a553423f726feb9d98ee6"
+source = "git+https://github.com/native-rs/sdk?rev=67d01a2783b73f288c7a04e0262c3ce936ded147#67d01a2783b73f288c7a04e0262c3ce936ded147"
 dependencies = [
  "tempfile",
  "thiserror",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "native-pack"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "flate2",
  "native-fs",
@@ -2778,7 +2778,7 @@ dependencies = [
 [[package]]
 name = "native-ui"
 version = "1.0.0"
-source = "git+https://github.com/native-rs/sdk?rev=35d1269cde04449a270a553423f726feb9d98ee6#35d1269cde04449a270a553423f726feb9d98ee6"
+source = "git+https://github.com/native-rs/sdk?rev=67d01a2783b73f288c7a04e0262c3ce936ded147#67d01a2783b73f288c7a04e0262c3ce936ded147"
 dependencies = [
  "gpui",
  "serde_json",
@@ -3320,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "pack-desktop"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "async-channel",
  "embed-resource",
