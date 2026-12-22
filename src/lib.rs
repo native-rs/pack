@@ -461,11 +461,25 @@ fn write_member(
     if written != *size {
         return Err(invalid("Размер извлечённого файла не совпадает с архивом"));
     }
+    publish_member(temporary, &target, cancelled, File::sync_data)?;
+    Ok(true)
+}
+
+// Match the data-flush contract of released Pack 0.3.5. Atomic publication alone
+// does not force file bytes to storage. This is not a directory or archive transaction.
+fn publish_member(
+    temporary: NamedTempFile,
+    target: &Path,
+    cancelled: &impl Fn() -> bool,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    check_cancelled(cancelled)?;
+    sync(temporary.as_file())?;
     check_cancelled(cancelled)?;
     temporary
         .persist_noclobber(target)
         .map_err(|error| error.error)?;
-    Ok(true)
+    Ok(())
 }
 
 // Claim the folder with a single filesystem operation. Never reuse an existing folder.
@@ -844,6 +858,34 @@ fn invalid(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_sync_failure_and_cancellation_during_sync_do_not_publish() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("entry");
+        let failed = publish_member(
+            NamedTempFile::new_in(&dir)?,
+            &target,
+            &|| false,
+            |_| Err(ErrorKind::StorageFull.into()),
+        );
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::StorageFull);
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+
+        let cancelled = std::cell::Cell::new(false);
+        let stopped = publish_member(
+            NamedTempFile::new_in(&dir)?,
+            &target,
+            &|| cancelled.get(),
+            |_| {
+                cancelled.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(stopped.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn checks_total_space_before_creating_the_destination() -> io::Result<()> {
