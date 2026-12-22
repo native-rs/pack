@@ -863,12 +863,9 @@ mod tests {
     fn member_sync_failure_and_cancellation_during_sync_do_not_publish() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let target = dir.path().join("entry");
-        let failed = publish_member(
-            NamedTempFile::new_in(&dir)?,
-            &target,
-            &|| false,
-            |_| Err(ErrorKind::StorageFull.into()),
-        );
+        let failed = publish_member(NamedTempFile::new_in(&dir)?, &target, &|| false, |_| {
+            Err(ErrorKind::StorageFull.into())
+        });
         assert_eq!(failed.unwrap_err().kind(), ErrorKind::StorageFull);
         assert_eq!(fs::read_dir(&dir)?.count(), 0);
 
